@@ -11,4 +11,6 @@ This is a **read-only historical guide**, not a current work-package registry, r
 
 - [Folia admission audit (October 25, 2026; PR #743)](folia-admission-audit-2026-10-25/README.md) — exact historical QA report, superseding mainline scanner/tests and preserved stacked-branch provenance.
 
+- [Offline Discord mute review (October 14, 2026; PR #605)](offline-discord-mute-review-2026-10-14/README.md) — exact historical contract and handoff, original coordination additions, and the current paired implementation NO-GO track.
+
 Use the [source catalog](../SOURCE-CATALOG.md) for the original 289-path inventory and subsequent content classifications, the [timeline](../TIMELINE.md) for selected milestones, and [cleanup issue #426](https://github.com/wsg138/EnthusiaStaff/issues/426) for current review decisions. Archive navigation does not authorize deleting originals or old Git branches.
