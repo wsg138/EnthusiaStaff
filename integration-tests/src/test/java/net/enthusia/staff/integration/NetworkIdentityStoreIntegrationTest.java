@@ -349,7 +349,7 @@ class NetworkIdentityStoreIntegrationTest {
     @Test
     void verifiedRelinkSharesActiveSourceAfterStaffRevokesAlreadyRevokedChild() throws SQLException {
         Instant now = Instant.now();
-        VerifiedPair pair = verifiedPair(now, "ALTLINKREVOKE001", "RevChild", "18446744073709550076");
+        VerifiedPair pair = verifiedPair(now, "0000000000000076", "RevChild", "18446744073709550076");
         assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
         pair.accounts().unlink(pair.discord(), pair.alt(), pair.altRevision(),
                 "staff-revoke-unlink-" + pair.alt(), now.plusSeconds(3));
@@ -369,7 +369,7 @@ class NetworkIdentityStoreIntegrationTest {
     @Test
     void verifiedLinkDoesNotReapplyRevokedSourceSanction() throws SQLException {
         Instant now = Instant.now();
-        VerifiedPair pair = verifiedPair(now, "ALTLINKSOURCE002", "RevSource", "18446744073709550077");
+        VerifiedPair pair = verifiedPair(now, "0000000000000077", "RevSource", "18446744073709550077");
         assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
         assertInstanceOf(ExactSanctionChangeResult.Applied.class,
                 revokeExact(pair, derivedSanctionId(pair), 0, "child"));
