@@ -1368,8 +1368,7 @@ final class JdaStaffModerationListener extends ListenerAdapter {
         try {
             jda.retrieveUserById(Long.toUnsignedString(actorId)).complete()
                     .openPrivateChannel().complete()
-                    .sendMessage("**PUNISHMENT PREVIEW — NOT SENT TO THE PLAYER**\n"
-                            + prepared.content() + "\nConfirm here only after reviewing the notice below.")
+                    .sendMessage(prepared.previewConfirmationContent(false))
                     .setAllowedMentions(List.of())
                     .addEmbeds(embed)
                     .addComponents(controls, PunishmentNotificationDiscordPresentation.appealRow())
@@ -1379,8 +1378,7 @@ final class JdaStaffModerationListener extends ListenerAdapter {
         } catch (RuntimeException dmUnavailable) {
             // Discord users can close DMs; retain the same confirmation token and
             // allow an ephemeral guild-only fallback instead of silently losing it.
-            hook.sendMessage("I could not deliver the preview to your DMs. "
-                    + "Review the proposed player notification here instead. Nothing has been applied.")
+            hook.sendMessage(prepared.previewConfirmationContent(true))
                     .setAllowedMentions(List.of())
                     .addEmbeds(embed)
                     .addComponents(controls, PunishmentNotificationDiscordPresentation.appealRow())
