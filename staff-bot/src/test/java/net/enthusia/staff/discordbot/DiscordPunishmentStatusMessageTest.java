@@ -73,6 +73,23 @@ class DiscordPunishmentStatusMessageTest {
         assertFalse(DiscordPunishmentCommandController.isConfirmation(prepared.cancellationCustomId()));
     }
 
+    @Test
+    void bothPreviewPathsIdentifyTheTargetAndProposedDuration() {
+        var prepared = new DiscordPunishmentCommandController.Prepared(
+                "Confirm Discord mute for <@123> (1 hour).",
+                "d07ci:" + UUID.randomUUID());
+
+        String dm = prepared.previewConfirmationContent(false);
+        String fallback = prepared.previewConfirmationContent(true);
+
+        for (String preview : java.util.List.of(dm, fallback)) {
+            assertTrue(preview.contains("NOT SENT TO THE PLAYER"));
+            assertTrue(preview.contains("Confirm Discord mute for <@123> (1 hour)."));
+        }
+        assertTrue(fallback.contains("nothing has been applied"));
+        assertFalse(dm.contains("could not deliver"));
+    }
+
     private static DiscordPunishment pendingWarning() {
         DiscordPunishmentIntent intent = new DiscordPunishmentIntent(
                 DiscordConsequenceType.WARNING,
