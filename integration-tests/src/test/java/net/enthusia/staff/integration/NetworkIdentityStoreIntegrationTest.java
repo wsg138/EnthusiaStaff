@@ -62,6 +62,11 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class NetworkIdentityStoreIntegrationTest {
     private static final String SOURCE_NAME = "Source";
     private static final String ALT_EXCEPTION_PREFIX = "alt-exception:";
+    private static final String ACTIVE_STATUS = "ACTIVE";
+    private static final String REVOKED_STATUS = "REVOKED";
+    private static final String INHERITED_EVENT = "INHERITED";
+    private static final String NETWORK_SUFFIX = ":network";
+    private static final String DISCORD_SUFFIX = ":discord";
     private static final String JOINING_NAME = "Joining";
     private static final String GET_CONNECTION_METHOD = "getConnection";
     private static final String EXECUTE_QUERY_METHOD = "executeQuery";
@@ -111,7 +116,7 @@ class NetworkIdentityStoreIntegrationTest {
                 "ALTCASE000000001",
                 source,
                 "BAN",
-                "ACTIVE",
+                ACTIVE_STATUS,
                 now.minusSeconds(30),
                 expiration
         );
@@ -150,7 +155,7 @@ class NetworkIdentityStoreIntegrationTest {
                     SELECT message_type, payload_json FROM network_outbox
                     WHERE idempotency_key = ?
                     """)) {
-            statement.setString(1, "inherit:" + joining + ":" + sourceSanction + ":network");
+            statement.setString(1, "inherit:" + joining + ":" + sourceSanction + NETWORK_SUFFIX);
             try (ResultSet row = statement.executeQuery()) {
                 assertTrue(row.next(), "inherited sanctions must emit online effects, not only cache refresh");
                 assertEquals("PUNISHMENT_CREATED", row.getString("message_type"));
@@ -172,7 +177,7 @@ class NetworkIdentityStoreIntegrationTest {
             statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sourceSanction));
             try (ResultSet result = statement.executeQuery()) {
                 assertTrue(result.next());
-                assertEquals("REVOKED", result.getString("status"),
+                assertEquals(REVOKED_STATUS, result.getString("status"),
                         "verified household exception must reverse existing inherited ban");
             }
         }
@@ -191,7 +196,7 @@ class NetworkIdentityStoreIntegrationTest {
         String caseId = "ALTDOWNGRADE0001";
         MariaDbIntegrationSupport.insertCase(DATABASE, caseId, source, reviewer, now.minusSeconds(40));
         MariaDbIntegrationSupport.insertSanction(DATABASE, sanction, caseId, source,
-                "BAN", "ACTIVE", now.minusSeconds(30), now.plusSeconds(900));
+                "BAN", ACTIVE_STATUS, now.minusSeconds(30), now.plusSeconds(900));
         JdbcNetworkIdentityStore store = store();
         assertTrue(store.setRelationship(source, alt, AltRelationshipState.CONFIRMED_ALT,
                 reviewer, now, "Manually established same-person relationship"));
@@ -207,7 +212,7 @@ class NetworkIdentityStoreIntegrationTest {
             statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet result = statement.executeQuery()) {
                 assertTrue(result.next());
-                assertEquals("REVOKED", result.getString("status"));
+                assertEquals(REVOKED_STATUS, result.getString("status"));
             }
         }
     }
@@ -229,11 +234,11 @@ class NetworkIdentityStoreIntegrationTest {
         UUID mute = UUID.randomUUID();
         UUID publicMute = UUID.randomUUID();
         MariaDbIntegrationSupport.insertSanction(DATABASE, ban, caseId, source,
-                "BAN", "ACTIVE", now.minusSeconds(20), now.plusSeconds(900));
+                "BAN", ACTIVE_STATUS, now.minusSeconds(20), now.plusSeconds(900));
         MariaDbIntegrationSupport.insertSanction(DATABASE, mute, caseId, source,
-                "MUTE", "ACTIVE", now.minusSeconds(20), now.plusSeconds(900));
+                "MUTE", ACTIVE_STATUS, now.minusSeconds(20), now.plusSeconds(900));
         MariaDbIntegrationSupport.insertSanction(DATABASE, publicMute, caseId, source,
-                "PUBLIC_MUTE", "ACTIVE", now.minusSeconds(20), now.plusSeconds(900));
+                "PUBLIC_MUTE", ACTIVE_STATUS, now.minusSeconds(20), now.plusSeconds(900));
 
         JdbcDiscordModerationPersistenceStore accounts = new JdbcDiscordModerationPersistenceStore(dataSource);
         DiscordUserId shared = new DiscordUserId("18446744073709550013");
@@ -265,7 +270,7 @@ class NetworkIdentityStoreIntegrationTest {
                 "unlink-derived-" + pair.alt(), now.plusSeconds(3));
         assertTrue(result.link().unlinkedAt().isPresent());
         assertTrue(pair.accounts().currentLink(pair.alt()).isEmpty());
-        assertDerivedState(pair, "REVOKED", 1);
+        assertDerivedState(pair, REVOKED_STATUS, 1);
         assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 1);
         assertTrue(pair.accounts().unlink(pair.discord(), pair.alt(), pair.altRevision(),
                 "unlink-derived-" + pair.alt(), now.plusSeconds(3)).replayed());
@@ -273,8 +278,8 @@ class NetworkIdentityStoreIntegrationTest {
 
         relinkAltAndInherit(pair, now.plusSeconds(5));
         assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(7), false).inheritedSanctions());
-        assertDerivedState(pair, "ACTIVE", 2);
-        assertDerivedEventCount(pair, "INHERITED", 2);
+        assertDerivedState(pair, ACTIVE_STATUS, 2);
+        assertDerivedEventCount(pair, INHERITED_EVENT, 2);
 
         manuallyRevoke(pair, now.plusSeconds(8), now.plusSeconds(8), UUID.randomUUID());
         assertVerifiedReactivation(pair, now.plusSeconds(9), 4, 3);
@@ -304,7 +309,7 @@ class NetworkIdentityStoreIntegrationTest {
         manuallyRevoke(pair, now.plusSeconds(8), now.plusSeconds(30), new UUID(0, 0));
         skewAutomaticUnlinkEventTimestamp(pair, now.plusSeconds(automaticEventOffset));
         assertAutomaticEventSortsAfterManualRevocation(pair);
-        assertDerivedState(pair, "REVOKED", 3);
+        assertDerivedState(pair, REVOKED_STATUS, 3);
 
         // Independently confirmed relationships do not get the verified-account override.
         // Old automatic evidence cannot authorize an unverified reactivation.
@@ -315,8 +320,8 @@ class NetworkIdentityStoreIntegrationTest {
                 pair.reviewer(), now.plusSeconds(31), "Independent staff-confirmed relationship"));
         OutboxKeys before = outboxKeys();
         assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(32), false).inheritedSanctions());
-        assertDerivedState(pair, "REVOKED", 3);
-        assertDerivedEventCount(pair, "INHERITED", 2);
+        assertDerivedState(pair, REVOKED_STATUS, 3);
+        assertDerivedEventCount(pair, INHERITED_EVENT, 2);
         assertEquals(before, outboxKeys(), "unverified relation must not override manual revocation");
 
         pair.accounts().link(pair.discord(), pair.alt(), DiscordMinecraftLinkSource.STAFF_RECOVERY,
@@ -331,14 +336,14 @@ class NetworkIdentityStoreIntegrationTest {
                 "suppressed observations must not apply inherited sanctions");
         assertEquals(before, outboxKeys());
         assertEquals(1, store().observeConnectedAlts(pair.alt(), now, false).inheritedSanctions());
-        assertDerivedState(pair, "ACTIVE", revision);
-        assertDerivedEventCount(pair, "INHERITED", count);
+        assertDerivedState(pair, ACTIVE_STATUS, revision);
+        assertDerivedEventCount(pair, INHERITED_EVENT, count);
         assertOriginalSanctionActive(pair.sanction());
         String key = "inherit:" + pair.alt() + ":" + pair.sanction() + ":reactivate:" + revision;
         Set<String> network = new HashSet<>(before.network());
-        network.add(key + ":network");
+        network.add(key + NETWORK_SUFFIX);
         Set<String> discord = new HashSet<>(before.discord());
-        discord.add(key + ":discord");
+        discord.add(key + DISCORD_SUFFIX);
         discord.add(key + ":alt-review");
         OutboxKeys after = new OutboxKeys(network, discord);
         assertEquals(after, outboxKeys());
@@ -357,12 +362,12 @@ class NetworkIdentityStoreIntegrationTest {
         var noChange = assertInstanceOf(ExactSanctionChangeResult.NoChange.class,
                 revokeExact(pair, child, 1, "already-revoked"));
         assertEquals("ALREADY_REVOKED", noChange.code());
-        assertDerivedState(pair, "REVOKED", 1);
+        assertDerivedState(pair, REVOKED_STATUS, 1);
         relinkAltAndInherit(pair, now.plusSeconds(5));
-        assertDerivedState(pair, "ACTIVE", 2);
+        assertDerivedState(pair, ACTIVE_STATUS, 2);
         assertInstanceOf(ExactSanctionChangeResult.Applied.class,
                 revokeExact(pair, child, 2, "linked-child"));
-        assertDerivedState(pair, "REVOKED", 3);
+        assertDerivedState(pair, REVOKED_STATUS, 3);
         assertVerifiedReactivation(pair, now.plusSeconds(8), 4, 3);
     }
 
@@ -373,13 +378,13 @@ class NetworkIdentityStoreIntegrationTest {
         assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
         assertInstanceOf(ExactSanctionChangeResult.Applied.class,
                 revokeExact(pair, derivedSanctionId(pair), 0, "child"));
-        assertDerivedState(pair, "REVOKED", 1);
+        assertDerivedState(pair, REVOKED_STATUS, 1);
         assertInstanceOf(ExactSanctionChangeResult.Applied.class,
                 revokeExact(pair, pair.sanction(), 0, "source"));
         OutboxKeys before = outboxKeys();
         assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(5), false).inheritedSanctions());
         assertEquals(before, outboxKeys());
-        assertDerivedEventCount(pair, "INHERITED", 1);
+        assertDerivedEventCount(pair, INHERITED_EVENT, 1);
     }
 
     @Test
@@ -390,7 +395,7 @@ class NetworkIdentityStoreIntegrationTest {
         manuallyRevoke(pair, now.plusSeconds(3), now.plusSeconds(3), UUID.randomUUID());
         OutboxKeys before = outboxKeys();
         assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(901), false).inheritedSanctions());
-        assertDerivedState(pair, "REVOKED", 1);
+        assertDerivedState(pair, REVOKED_STATUS, 1);
         assertEquals(before, outboxKeys());
     }
 
@@ -435,7 +440,7 @@ class NetworkIdentityStoreIntegrationTest {
         assertTrue(pair.accounts().currentLink(pair.source()).isEmpty());
         assertEquals(pair.alt(), pair.accounts().subjectForDiscord(pair.discord()).orElseThrow()
                 .subject().mainMinecraftAccount().orElseThrow().playerId());
-        assertDerivedState(pair, "REVOKED", 1);
+        assertDerivedState(pair, REVOKED_STATUS, 1);
         assertOriginalSanctionActive(pair.sanction());
         assertTrue(pair.accounts().unlink(pair.discord(), pair.source(), pair.sourceRevision(),
                 replacement, "unlink-original-" + pair.source(), now.plusSeconds(3)).replayed());
@@ -444,7 +449,7 @@ class NetworkIdentityStoreIntegrationTest {
         pair.accounts().link(pair.discord(), pair.source(), DiscordMinecraftLinkSource.STAFF_RECOVERY,
                 "source-relink-" + pair.source(), now.plusSeconds(5));
         assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(6), false).inheritedSanctions());
-        assertDerivedState(pair, "ACTIVE", 2);
+        assertDerivedState(pair, ACTIVE_STATUS, 2);
         assertOriginalSanctionActive(pair.sanction());
     }
 
@@ -474,7 +479,7 @@ class NetworkIdentityStoreIntegrationTest {
         assertOutboxRevocations(2);
         assertTrue(pair.accounts().currentLink(pair.alt()).isEmpty());
 
-        assertDerivedState(pair, "REVOKED", 3);
+        assertDerivedState(pair, REVOKED_STATUS, 3);
         assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 2);
         assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(7), false).inheritedSanctions());
     }
@@ -506,7 +511,7 @@ class NetworkIdentityStoreIntegrationTest {
         MariaDbIntegrationSupport.insertPlayer(DATABASE, alt, prefix + "Alt", now.minusSeconds(100));
         MariaDbIntegrationSupport.insertCase(DATABASE, caseId, source, reviewer, now.minusSeconds(40));
         MariaDbIntegrationSupport.insertSanction(DATABASE, sanction, caseId, source,
-                "BAN", "ACTIVE", now.minusSeconds(30), now.plusSeconds(900));
+                "BAN", ACTIVE_STATUS, now.minusSeconds(30), now.plusSeconds(900));
         var accounts = new JdbcDiscordModerationPersistenceStore(dataSource);
         var discord = new DiscordUserId(discordId);
         var sourceLink = accounts.link(discord, source, DiscordMinecraftLinkSource.STAFF_RECOVERY,
@@ -610,7 +615,7 @@ class NetworkIdentityStoreIntegrationTest {
             state.setBytes(1, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet rows = state.executeQuery()) {
                 assertTrue(rows.next());
-                assertEquals("ACTIVE", rows.getString("status"));
+                assertEquals(ACTIVE_STATUS, rows.getString("status"));
             }
         }
     }
@@ -623,12 +628,12 @@ class NetworkIdentityStoreIntegrationTest {
         assertEquals(expected, discord.size(), "Discord outbox revocation count");
         Set<String> roots = new HashSet<>();
         for (String key : network) {
-            assertTrue(key.startsWith(ALT_EXCEPTION_PREFIX) && key.endsWith(":network"));
-            assertTrue(roots.add(key.substring(0, key.length() - ":network".length())));
+            assertTrue(key.startsWith(ALT_EXCEPTION_PREFIX) && key.endsWith(NETWORK_SUFFIX));
+            assertTrue(roots.add(key.substring(0, key.length() - NETWORK_SUFFIX.length())));
         }
         for (String key : discord) {
-            assertTrue(key.startsWith(ALT_EXCEPTION_PREFIX) && key.endsWith(":discord"));
-            assertTrue(roots.remove(key.substring(0, key.length() - ":discord".length())));
+            assertTrue(key.startsWith(ALT_EXCEPTION_PREFIX) && key.endsWith(DISCORD_SUFFIX));
+            assertTrue(roots.remove(key.substring(0, key.length() - DISCORD_SUFFIX.length())));
         }
         assertTrue(roots.isEmpty(), "every revocation must have a distinct paired network/Discord key");
     }
@@ -686,7 +691,7 @@ class NetworkIdentityStoreIntegrationTest {
         String caseId = "ALTLINKMANUAL001";
         MariaDbIntegrationSupport.insertCase(DATABASE, caseId, source, reviewer, now.minusSeconds(40));
         MariaDbIntegrationSupport.insertSanction(DATABASE, sanction, caseId, source,
-                "BAN", "ACTIVE", now.minusSeconds(30), now.plusSeconds(900));
+                "BAN", ACTIVE_STATUS, now.minusSeconds(30), now.plusSeconds(900));
         var accounts = new JdbcDiscordModerationPersistenceStore(dataSource);
         var discord = new DiscordUserId("18446744073709550072");
         accounts.link(discord, source, DiscordMinecraftLinkSource.STAFF_RECOVERY,
@@ -707,7 +712,7 @@ class NetworkIdentityStoreIntegrationTest {
             statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet rows = statement.executeQuery()) {
                 assertTrue(rows.next());
-                assertEquals("ACTIVE", rows.getString("status"));
+                assertEquals(ACTIVE_STATUS, rows.getString("status"));
             }
         }
     }
@@ -725,7 +730,7 @@ class NetworkIdentityStoreIntegrationTest {
         MariaDbIntegrationSupport.insertCase(DATABASE, caseId, source, moderator, now.minusSeconds(30));
         UUID ban = UUID.randomUUID();
         MariaDbIntegrationSupport.insertSanction(DATABASE, ban, caseId, source,
-                "BAN", "ACTIVE", now.minusSeconds(20), null);
+                "BAN", ACTIVE_STATUS, now.minusSeconds(20), null);
 
         JdbcDiscordModerationPersistenceStore accounts = new JdbcDiscordModerationPersistenceStore(dataSource);
         DiscordUserId shared = new DiscordUserId("18446744073709550014");
@@ -751,7 +756,7 @@ class NetworkIdentityStoreIntegrationTest {
         MariaDbIntegrationSupport.insertCase(DATABASE, caseId, banned, reviewer, now.minusSeconds(30));
         UUID sanction = UUID.randomUUID();
         MariaDbIntegrationSupport.insertSanction(DATABASE, sanction, caseId, banned,
-                "BAN", "ACTIVE", now.minusSeconds(20), null);
+                "BAN", ACTIVE_STATUS, now.minusSeconds(20), null);
 
         assertTrue(store().setRelationship(banned, other, AltRelationshipState.CONFIDENT,
                 reviewer, now, "Evidence under the automatic threshold"));
@@ -1037,7 +1042,7 @@ class NetworkIdentityStoreIntegrationTest {
         MariaDbIntegrationSupport.insertPlayer(DATABASE, joining, JOINING_NAME, now.minusSeconds(10));
         MariaDbIntegrationSupport.insertCase(DATABASE, caseId, source, actor, now.minusSeconds(45));
         MariaDbIntegrationSupport.insertSanction(
-                DATABASE, sourceSanction, caseId, source, "BAN", "ACTIVE",
+                DATABASE, sourceSanction, caseId, source, "BAN", ACTIVE_STATUS,
                 now.minusSeconds(40), now.plus(Duration.ofDays(2))
         );
         ProtectedNetworkIdentity identity = identity(1, token);

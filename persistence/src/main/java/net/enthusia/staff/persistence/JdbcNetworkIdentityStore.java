@@ -160,7 +160,7 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
         if (inheritancePolicy.shouldInherit(relationship.state(), false)) {
             int inherited = inheritAll(
                     connection, joiningPlayerId, match.playerId(),
-                    new InheritanceAuthority(relationship.state(), false), active, observedAt
+                    relationship.state(), false, active, observedAt
             );
             return new MatchOutcome(inherited, inherited);
         }
@@ -194,19 +194,18 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
         return relationship;
     }
 
-    private record InheritanceAuthority(AltRelationshipState state, boolean verifiedDiscordLink) { }
-
     private int inheritAll(
             Connection connection,
             UUID joiningPlayerId,
             UUID sourcePlayerId,
-            InheritanceAuthority authority,
+            AltRelationshipState state,
+            boolean verifiedDiscordLink,
             List<SourceSanction> active,
             Instant observedAt
     ) throws SQLException, JsonProcessingException {
         int inherited = 0;
         for (SourceSanction source : active) {
-            if (inherit(connection, joiningPlayerId, sourcePlayerId, source, authority, observedAt)) {
+            if (inherit(connection, joiningPlayerId, sourcePlayerId, source, state, verifiedDiscordLink, observedAt)) {
                 inherited++;
             }
         }
@@ -271,9 +270,8 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
                     );
                     inherited += inheritAll(
                             connection, joiningPlayerId, peer.playerId(),
-                            new InheritanceAuthority(
-                                    currentVerifiedDiscordLink ? AltRelationshipState.CONFIRMED_ALT : state,
-                                    currentVerifiedDiscordLink), active, observedAt
+                            currentVerifiedDiscordLink ? AltRelationshipState.CONFIRMED_ALT : state,
+                            currentVerifiedDiscordLink, active, observedAt
                     );
                 }
                 connection.commit();
@@ -966,11 +964,12 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
             UUID joiningPlayerId,
             UUID sourcePlayerId,
             SourceSanction source,
-            InheritanceAuthority authority,
+            AltRelationshipState state,
+            boolean verifiedDiscordLink,
             Instant now
     ) throws SQLException, JsonProcessingException {
         Optional<InheritedActivation> activation = activateInheritedSanction(
-                connection, joiningPlayerId, source, authority.verifiedDiscordLink(), now);
+                connection, joiningPlayerId, source, verifiedDiscordLink, now);
         if (activation.isEmpty()) {
             return false;
         }
@@ -982,7 +981,7 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
                 "sourcePlayerId", sourcePlayerId.toString(),
                 "sourceSanctionId", source.sanctionId().toString(),
                 "sanctionType", source.type().name(),
-                "relationshipState", authority.state().name()
+                "relationshipState", state.name()
         ));
         String networkPayload = json.writeValueAsString(Map.of(
                 "caseId", source.caseId(),
