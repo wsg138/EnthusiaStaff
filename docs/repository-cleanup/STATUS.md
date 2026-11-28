@@ -5,6 +5,14 @@
 
 **Latest verified source snapshot:** 2026-11-15, `main` at [`ac6c323`](https://github.com/wsg138/EnthusiaStaff/commit/ac6c323ce5eda0ff2ad04705936a256dbd01659a). The PR states and release blockers below were checked against GitHub on that date; they may change after this snapshot. The live EnthusiaStaff 0.1.1 deployment is distinct from the newer, uninstalled source changes and candidate builds.
 
+## November 28 checkpoint — current work
+
+- Current main snapshot: [`1f3e9407`](https://github.com/wsg138/EnthusiaStaff/commit/1f3e940749ce203126d1f6f5616a9427b834ea49); live installation not reverified. Documentation PR #836 is merged. 120 open PRs / 111 drafts in the November 28 GitHub listing; counts include stacked drafts and do not measure release readiness.
+- Worker sprint [#835](https://github.com/wsg138/EnthusiaStaff/issues/835): W01 #839 and W03 #838 merged to the isolated #826 integration branch only. W02 combined test PR #844 passed hosted MariaDB, aggregate coverage, Codacy and CodeRabbit checks, but **requires policy rework**, not final merge.
+- Owner decisions [#840](https://github.com/wsg138/EnthusiaStaff/issues/840) and [#843](https://github.com/wsg138/EnthusiaStaff/issues/843): verified linked accounts share active source punishments even after a child-only revocation; disabling automatic inheritance must still allow cleanup of unsupported existing sanctions. Revise #839/#844 code and assertions accordingly. Preserve unrelated/source-terminal protection, audit revisions and replay safety. Parent #826 remains DRAFT/NO-GO; no deployment.
+- Historical #743's unique dated report is preserved in [the Folia archive](../history/archive/folia-admission-audit-2026-10-25/README.md); its scanner and seven tests are superseded by merged #809 (14 tests). Closure pending archive merge; dependent branch #744 must remain intact.
+
+
 ## Completed and merged
 
 - [#788](https://github.com/wsg138/EnthusiaStaff/pull/788) — approved six-workstream scope and frozen list of **142 open PRs**.
