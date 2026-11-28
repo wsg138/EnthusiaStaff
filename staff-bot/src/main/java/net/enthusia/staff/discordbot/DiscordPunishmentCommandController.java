@@ -64,6 +64,14 @@ final class DiscordPunishmentCommandController {
         String cancellationCustomId() {
             return CANCEL_PREFIX + confirmationCustomId.substring(confirmationCustomId.indexOf(':') + 1);
         }
+
+        String previewConfirmationContent(boolean dmFallback) {
+            return "**PUNISHMENT PREVIEW — NOT SENT TO THE PLAYER**\n"
+                    + content + "\n"
+                    + (dmFallback
+                    ? "I could not deliver the preview to your DMs. Review it here; nothing has been applied."
+                    : "Confirm here only after reviewing the notice below.");
+        }
     }
 
     record Committed(String content, Optional<String> statusCustomId) {
