@@ -159,7 +159,8 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
         }
         if (inheritancePolicy.shouldInherit(relationship.state(), false)) {
             int inherited = inheritAll(
-                    connection, joiningPlayerId, match.playerId(), relationship.state(), active, observedAt
+                    connection, joiningPlayerId, match.playerId(),
+                    new InheritanceAuthority(relationship.state(), false), active, observedAt
             );
             return new MatchOutcome(inherited, inherited);
         }
@@ -193,17 +194,19 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
         return relationship;
     }
 
+    private record InheritanceAuthority(AltRelationshipState state, boolean verifiedDiscordLink) { }
+
     private int inheritAll(
             Connection connection,
             UUID joiningPlayerId,
             UUID sourcePlayerId,
-            AltRelationshipState state,
+            InheritanceAuthority authority,
             List<SourceSanction> active,
             Instant observedAt
     ) throws SQLException, JsonProcessingException {
         int inherited = 0;
         for (SourceSanction source : active) {
-            if (inherit(connection, joiningPlayerId, sourcePlayerId, source, state, observedAt)) {
+            if (inherit(connection, joiningPlayerId, sourcePlayerId, source, authority, observedAt)) {
                 inherited++;
             }
         }
@@ -268,8 +271,9 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
                     );
                     inherited += inheritAll(
                             connection, joiningPlayerId, peer.playerId(),
-                            currentVerifiedDiscordLink ? AltRelationshipState.CONFIRMED_ALT : state,
-                            active, observedAt
+                            new InheritanceAuthority(
+                                    currentVerifiedDiscordLink ? AltRelationshipState.CONFIRMED_ALT : state,
+                                    currentVerifiedDiscordLink), active, observedAt
                     );
                 }
                 connection.commit();
@@ -962,11 +966,11 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
             UUID joiningPlayerId,
             UUID sourcePlayerId,
             SourceSanction source,
-            AltRelationshipState state,
+            InheritanceAuthority authority,
             Instant now
     ) throws SQLException, JsonProcessingException {
         Optional<InheritedActivation> activation = activateInheritedSanction(
-                connection, joiningPlayerId, source, now);
+                connection, joiningPlayerId, source, authority.verifiedDiscordLink(), now);
         if (activation.isEmpty()) {
             return false;
         }
@@ -978,7 +982,7 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
                 "sourcePlayerId", sourcePlayerId.toString(),
                 "sourceSanctionId", source.sanctionId().toString(),
                 "sanctionType", source.type().name(),
-                "relationshipState", state.name()
+                "relationshipState", authority.state().name()
         ));
         String networkPayload = json.writeValueAsString(Map.of(
                 "caseId", source.caseId(),
@@ -997,12 +1001,14 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
     private record InheritedActivation(UUID sanctionId, String idempotencyKey) { }
 
     /**
-     * Preserve the unique target/source inherited row across relinks. A child can only
-     * be reactivated only when the current sanction revision has a matching automatic
-     * revocation event. Wall clocks and random event IDs cannot establish this ordering.
+     * Preserve the unique target/source inherited row across relinks. Current verified
+     * Discord peers share an active source sanction even after child-only revocation.
+     * Without current verified linkage, require revision-bound automatic revocation proof.
+     * The caller holds the verified-link and active source locks when claiming verified authority.
      */
     private static Optional<InheritedActivation> activateInheritedSanction(
-            Connection connection, UUID joiningPlayerId, SourceSanction source, Instant now
+            Connection connection, UUID joiningPlayerId, SourceSanction source,
+            boolean verifiedDiscordLink, Instant now
     ) throws SQLException {
         String baseKey = "inherit:" + joiningPlayerId + ':' + source.sanctionId();
         try (PreparedStatement existing = connection.prepareStatement("""
@@ -1015,9 +1021,12 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
             try (ResultSet rows = existing.executeQuery()) {
                 if (rows.next()) {
                     UUID id = UuidBytes.fromBytes(rows.getBytes("sanction_id"));
-                    return reactivateInheritedSanction(
-                            connection, id, rows.getString("status"), rows.getLong("revision"), source, now, baseKey
-                    );
+                    long revision = rows.getLong("revision");
+                    if (!"REVOKED".equals(rows.getString("status"))
+                            || (!verifiedDiscordLink && !hasAutomaticRevocationProof(connection, id, revision))) {
+                        return Optional.empty();
+                    }
+                    return reactivateInheritedSanction(connection, id, revision, source, now, baseKey);
                 }
             }
         }
@@ -1025,12 +1034,9 @@ public final class JdbcNetworkIdentityStore implements NetworkIdentityStore {
     }
 
     private static Optional<InheritedActivation> reactivateInheritedSanction(
-            Connection connection, UUID id, String status, long revision,
+            Connection connection, UUID id, long revision,
             SourceSanction source, Instant now, String baseKey
     ) throws SQLException {
-        if (!"REVOKED".equals(status) || !hasAutomaticRevocationProof(connection, id, revision)) {
-            return Optional.empty();
-        }
         try (PreparedStatement update = connection.prepareStatement("""
                 UPDATE sanctions
                 SET status = 'ACTIVE', activated_at = ?, ended_at = NULL,

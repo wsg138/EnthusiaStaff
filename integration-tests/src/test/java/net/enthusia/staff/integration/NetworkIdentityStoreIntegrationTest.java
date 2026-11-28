@@ -2,6 +2,7 @@ package net.enthusia.staff.integration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -30,14 +31,21 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import javax.sql.DataSource;
+import net.enthusia.staff.common.IdempotencyKey;
 import net.enthusia.staff.common.security.ProtectedNetworkIdentity;
 import net.enthusia.staff.domain.alt.AltRelationshipState;
 import net.enthusia.staff.domain.alt.NetworkIdentityObservationResult;
 import net.enthusia.staff.domain.alt.NetworkIdentityRetentionResult;
+import net.enthusia.staff.domain.auth.Actor;
+import net.enthusia.staff.domain.auth.StaffRank;
 import net.enthusia.staff.domain.moderation.DiscordMinecraftLinkSource;
 import net.enthusia.staff.domain.moderation.DiscordUserId;
 import net.enthusia.staff.domain.moderation.MainAccountSelectionSource;
 import net.enthusia.staff.domain.moderation.MainMinecraftAccount;
+import net.enthusia.staff.domain.sanction.ExactSanctionChangeRequest;
+import net.enthusia.staff.domain.sanction.ExactSanctionChangeResult;
+import net.enthusia.staff.domain.sanction.SanctionActionLimits;
+import net.enthusia.staff.domain.sanction.SanctionChangeAction;
 import net.enthusia.staff.persistence.JdbcDiscordModerationPersistenceStore;
 import net.enthusia.staff.persistence.JdbcNetworkIdentityStore;
 import net.enthusia.staff.persistence.MariaDb;
@@ -269,23 +277,20 @@ class NetworkIdentityStoreIntegrationTest {
         assertDerivedEventCount(pair, "INHERITED", 2);
 
         manuallyRevoke(pair, now.plusSeconds(8), now.plusSeconds(8), UUID.randomUUID());
-        OutboxKeys before = outboxKeys();
-        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(9), false).inheritedSanctions());
-        assertDerivedState(pair, "REVOKED", 3);
-        assertEquals(before, outboxKeys(), "manual revocation must not emit new enforcement");
+        assertVerifiedReactivation(pair, now.plusSeconds(9), 4, 3);
     }
 
     @Test
-    void manualRevocationSurvivesLaterTimestampOnEarlierAutomaticUnlinkEvent() throws SQLException {
-        assertManualRevocationWinsOverClockSkew(Instant.parse("2026-10-10T23:00:00Z"), 31);
+    void clockSkewCannotReactivateManualRevocationWithoutVerifiedLinkLaterTimestamp() throws SQLException {
+        assertManualRevocationRequiresVerifiedLink(Instant.parse("2026-10-10T23:00:00Z"), 31);
     }
 
     @Test
-    void manualRevocationSurvivesEqualTimestampAndRandomAutomaticEventId() throws SQLException {
-        assertManualRevocationWinsOverClockSkew(Instant.parse("2026-10-10T23:10:00Z"), 30);
+    void clockSkewCannotReactivateManualRevocationWithoutVerifiedLinkEqualTimestamp() throws SQLException {
+        assertManualRevocationRequiresVerifiedLink(Instant.parse("2026-10-10T23:10:00Z"), 30);
     }
 
-    private void assertManualRevocationWinsOverClockSkew(Instant now, long automaticEventOffset)
+    private void assertManualRevocationRequiresVerifiedLink(Instant now, long automaticEventOffset)
             throws SQLException {
         VerifiedPair pair = verifiedPair(now, "ALTLINKCLOCK001", "Clock", "18446744073709550074");
         assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
@@ -300,12 +305,120 @@ class NetworkIdentityStoreIntegrationTest {
         skewAutomaticUnlinkEventTimestamp(pair, now.plusSeconds(automaticEventOffset));
         assertAutomaticEventSortsAfterManualRevocation(pair);
         assertDerivedState(pair, "REVOKED", 3);
+
+        // Independently confirmed relationships do not get the verified-account override.
+        // Old automatic evidence cannot authorize an unverified reactivation.
+        long revision = pair.accounts().currentLink(pair.alt()).orElseThrow().revision();
+        pair.accounts().unlink(pair.discord(), pair.alt(), revision,
+                "clock-unlink-again-" + pair.alt(), now.plusSeconds(31));
+        assertTrue(store().setRelationship(pair.source(), pair.alt(), AltRelationshipState.CONFIRMED_ALT,
+                pair.reviewer(), now.plusSeconds(31), "Independent staff-confirmed relationship"));
         OutboxKeys before = outboxKeys();
-        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(32), false)
-                .inheritedSanctions(), "Manual revocation must remain terminal despite clock skew");
+        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(32), false).inheritedSanctions());
         assertDerivedState(pair, "REVOKED", 3);
         assertDerivedEventCount(pair, "INHERITED", 2);
-        assertEquals(before, outboxKeys(), "manual revocation must not emit new enforcement");
+        assertEquals(before, outboxKeys(), "unverified relation must not override manual revocation");
+
+        pair.accounts().link(pair.discord(), pair.alt(), DiscordMinecraftLinkSource.STAFF_RECOVERY,
+                "clock-relink-again-" + pair.alt(), now.plusSeconds(33));
+        assertVerifiedReactivation(pair, now.plusSeconds(34), 4, 3);
+    }
+
+    private void assertVerifiedReactivation(VerifiedPair pair, Instant now, long revision, int count)
+            throws SQLException {
+        OutboxKeys before = outboxKeys();
+        assertEquals(0, store().observeConnectedAlts(pair.alt(), now, true).inheritedSanctions(),
+                "suppressed observations must not apply inherited sanctions");
+        assertEquals(before, outboxKeys());
+        assertEquals(1, store().observeConnectedAlts(pair.alt(), now, false).inheritedSanctions());
+        assertDerivedState(pair, "ACTIVE", revision);
+        assertDerivedEventCount(pair, "INHERITED", count);
+        assertOriginalSanctionActive(pair.sanction());
+        String key = "inherit:" + pair.alt() + ":" + pair.sanction() + ":reactivate:" + revision;
+        Set<String> network = new HashSet<>(before.network());
+        network.add(key + ":network");
+        Set<String> discord = new HashSet<>(before.discord());
+        discord.add(key + ":discord");
+        discord.add(key + ":alt-review");
+        OutboxKeys after = new OutboxKeys(network, discord);
+        assertEquals(after, outboxKeys());
+        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(1), false).inheritedSanctions());
+        assertEquals(after, outboxKeys(), "replay must not duplicate enforcement");
+    }
+
+    @Test
+    void verifiedRelinkSharesActiveSourceAfterStaffRevokesAlreadyRevokedChild() throws SQLException {
+        Instant now = Instant.now();
+        VerifiedPair pair = verifiedPair(now, "ALTLINKREVOKE001", "RevChild", "18446744073709550076");
+        assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
+        pair.accounts().unlink(pair.discord(), pair.alt(), pair.altRevision(),
+                "staff-revoke-unlink-" + pair.alt(), now.plusSeconds(3));
+        UUID child = derivedSanctionId(pair);
+        var noChange = assertInstanceOf(ExactSanctionChangeResult.NoChange.class,
+                revokeExact(pair, child, 1, "already-revoked"));
+        assertEquals("ALREADY_REVOKED", noChange.code());
+        assertDerivedState(pair, "REVOKED", 1);
+        relinkAltAndInherit(pair, now.plusSeconds(5));
+        assertDerivedState(pair, "ACTIVE", 2);
+        assertInstanceOf(ExactSanctionChangeResult.Applied.class,
+                revokeExact(pair, child, 2, "linked-child"));
+        assertDerivedState(pair, "REVOKED", 3);
+        assertVerifiedReactivation(pair, now.plusSeconds(8), 4, 3);
+    }
+
+    @Test
+    void verifiedLinkDoesNotReapplyRevokedSourceSanction() throws SQLException {
+        Instant now = Instant.now();
+        VerifiedPair pair = verifiedPair(now, "ALTLINKSOURCE002", "RevSource", "18446744073709550077");
+        assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
+        assertInstanceOf(ExactSanctionChangeResult.Applied.class,
+                revokeExact(pair, derivedSanctionId(pair), 0, "child"));
+        assertDerivedState(pair, "REVOKED", 1);
+        assertInstanceOf(ExactSanctionChangeResult.Applied.class,
+                revokeExact(pair, pair.sanction(), 0, "source"));
+        OutboxKeys before = outboxKeys();
+        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(5), false).inheritedSanctions());
+        assertEquals(before, outboxKeys());
+        assertDerivedEventCount(pair, "INHERITED", 1);
+    }
+
+    @Test
+    void verifiedLinkDoesNotReapplyExpiredSourceSanction() throws SQLException {
+        Instant now = Instant.parse("2026-10-10T23:40:00Z");
+        VerifiedPair pair = verifiedPair(now, "ALTLINKEXPIRED01", "Expired", "18446744073709550078");
+        assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
+        manuallyRevoke(pair, now.plusSeconds(3), now.plusSeconds(3), UUID.randomUUID());
+        OutboxKeys before = outboxKeys();
+        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(901), false).inheritedSanctions());
+        assertDerivedState(pair, "REVOKED", 1);
+        assertEquals(before, outboxKeys());
+    }
+
+    private UUID derivedSanctionId(VerifiedPair pair) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement(
+                     "SELECT sanction_id FROM sanctions WHERE target_id = ? AND inherited_from = ?")) {
+            statement.setBytes(1, MariaDbIntegrationSupport.uuidBytes(pair.alt()));
+            statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(pair.sanction()));
+            try (ResultSet rows = statement.executeQuery()) {
+                assertTrue(rows.next());
+                ByteBuffer bytes = ByteBuffer.wrap(rows.getBytes("sanction_id"));
+                UUID id = new UUID(bytes.getLong(), bytes.getLong());
+                assertFalse(rows.next());
+                return id;
+            }
+        }
+    }
+
+    private ExactSanctionChangeResult revokeExact(VerifiedPair pair, UUID sanction, long revision, String suffix) {
+        var request = new ExactSanctionChangeRequest(
+                new IdempotencyKey("verified-share-revoke-" + sanction + "-" + suffix),
+                sanction, revision, new Actor(pair.reviewer(), "Integration Reviewer", StaffRank.FOUNDER),
+                SanctionChangeAction.REVOKE, Optional.empty(), "Staff revokes exact sanction in integration test",
+                Optional.empty(), Optional.empty(), "PAPER", true);
+        try (MariaDbRuntime runtime = MariaDb.initialize(MariaDbIntegrationSupport.databaseConfig(DATABASE))) {
+            return runtime.sanctionMutationStore().applyExact(request, new SanctionActionLimits(10, 1000, true));
+        }
     }
 
     @Test
