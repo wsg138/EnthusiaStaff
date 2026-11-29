@@ -62,6 +62,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 class NetworkIdentityStoreIntegrationTest {
     private static final String SOURCE_NAME = "Source";
     private static final String ALT_EXCEPTION_PREFIX = "alt-exception:";
+    private static final String STATUS_COLUMN = "status";
     private static final String ACTIVE_STATUS = "ACTIVE";
     private static final String REVOKED_STATUS = "REVOKED";
     private static final String INHERITED_EVENT = "INHERITED";
@@ -177,7 +178,7 @@ class NetworkIdentityStoreIntegrationTest {
             statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sourceSanction));
             try (ResultSet result = statement.executeQuery()) {
                 assertTrue(result.next());
-                assertEquals(REVOKED_STATUS, result.getString("status"),
+                assertEquals(REVOKED_STATUS, result.getString(STATUS_COLUMN),
                         "verified household exception must reverse existing inherited ban");
             }
         }
@@ -212,7 +213,7 @@ class NetworkIdentityStoreIntegrationTest {
             statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet result = statement.executeQuery()) {
                 assertTrue(result.next());
-                assertEquals(REVOKED_STATUS, result.getString("status"));
+                assertEquals(REVOKED_STATUS, result.getString(STATUS_COLUMN));
             }
         }
     }
@@ -493,7 +494,7 @@ class NetworkIdentityStoreIntegrationTest {
             state.setBytes(2, MariaDbIntegrationSupport.uuidBytes(pair.sanction()));
             try (ResultSet rows = state.executeQuery()) {
                 assertTrue(rows.next());
-                assertEquals(status, rows.getString("status"));
+                assertEquals(status, rows.getString(STATUS_COLUMN));
                 assertEquals(revision, rows.getLong("revision"));
                 assertFalse(rows.next(), "relinks must reuse the same derived sanction row");
             }
@@ -615,7 +616,7 @@ class NetworkIdentityStoreIntegrationTest {
             state.setBytes(1, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet rows = state.executeQuery()) {
                 assertTrue(rows.next());
-                assertEquals(ACTIVE_STATUS, rows.getString("status"));
+                assertEquals(ACTIVE_STATUS, rows.getString(STATUS_COLUMN));
             }
         }
     }
@@ -712,7 +713,7 @@ class NetworkIdentityStoreIntegrationTest {
             statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet rows = statement.executeQuery()) {
                 assertTrue(rows.next());
-                assertEquals(ACTIVE_STATUS, rows.getString("status"));
+                assertEquals(ACTIVE_STATUS, rows.getString(STATUS_COLUMN));
             }
         }
     }
