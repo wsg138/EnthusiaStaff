@@ -86,7 +86,7 @@ jobs:
           set -Eeuo pipefail
           root="$RUNNER_TEMP/servers"
           mkdir -p "$root/leaf115" "$root/paper128" "$root/paper129" "$root/paper129protolib" "$root/paper129via" "$root/paper129back" "$root/paper134"
-          leaf_url="https://api.leafmc.one/v2/projects/leaf/versions/1.21.11/builds/115/downloads/leaf-1.21.11-115.jar"
+          leaf_url="https://dl-data.leafmc.one/leaf/1.21.11/115/leaf-1.21.11-115.jar"
           curl --fail --location --retry 4 --retry-all-errors "$leaf_url" -o "$root/leaf115/server.jar"
           test "$(sha256sum "$root/leaf115/server.jar" | awk '{print $1}')" = "$LEAF_SHA256"
           printf 'runtime=Leaf 1.21.11 build 115\nsha256=%s\nurl=%s\n' "$LEAF_SHA256" "$leaf_url" > "$root/leaf115/receipt.txt"
