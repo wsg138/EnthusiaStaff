@@ -185,7 +185,7 @@ class NetworkIdentityStoreIntegrationTest {
     }
 
     @Test
-    void downgradingConfirmedAltRevokesPreviouslyInheritedSanction() throws SQLException {
+    void confirmedAltReactivatesOnlyAfterRevisionBoundAutomaticRevocation() throws SQLException {
         Instant now = Instant.parse("2026-10-10T19:30:00Z");
         UUID reviewer = UUID.randomUUID();
         UUID source = UUID.randomUUID();
@@ -202,20 +202,14 @@ class NetworkIdentityStoreIntegrationTest {
         assertTrue(store.setRelationship(source, alt, AltRelationshipState.CONFIRMED_ALT,
                 reviewer, now, "Manually established same-person relationship"));
         assertEquals(1, store.observeConnectedAlts(alt, now.plusSeconds(1), false).inheritedSanctions());
-        assertEquals(1, inheritedSanctionCount(alt, sanction));
+        UUID child = derivedSanctionId(alt, sanction);
         assertTrue(store.setRelationship(source, alt, AltRelationshipState.LOW_CONFIDENCE,
                 reviewer, now.plusSeconds(2), "Evidence disproved confirmed alt"));
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement("""
-                    SELECT status FROM sanctions WHERE target_id = ? AND inherited_from = ?
-                    """)) {
-            statement.setBytes(1, MariaDbIntegrationSupport.uuidBytes(alt));
-            statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sanction));
-            try (ResultSet result = statement.executeQuery()) {
-                assertTrue(result.next());
-                assertEquals(REVOKED_STATUS, result.getString(STATUS_COLUMN));
-            }
-        }
+        assertDerivedState(alt, sanction, REVOKED_STATUS, 1);
+        assertTrue(store.setRelationship(source, alt, AltRelationshipState.CONFIRMED_ALT,
+                reviewer, now.plusSeconds(3), "Independent evidence reconfirmed relationship"));
+        assertReactivation(alt, sanction, now.plusSeconds(4), 2, 2);
+        assertEquals(child, derivedSanctionId(alt, sanction));
     }
 
     @Test
@@ -332,15 +326,20 @@ class NetworkIdentityStoreIntegrationTest {
 
     private void assertVerifiedReactivation(VerifiedPair pair, Instant now, long revision, int count)
             throws SQLException {
+        assertReactivation(pair.alt(), pair.sanction(), now, revision, count);
+    }
+
+    private void assertReactivation(UUID alt, UUID sanction, Instant now, long revision, int count)
+            throws SQLException {
         OutboxKeys before = outboxKeys();
-        assertEquals(0, store().observeConnectedAlts(pair.alt(), now, true).inheritedSanctions(),
+        assertEquals(0, store().observeConnectedAlts(alt, now, true).inheritedSanctions(),
                 "suppressed observations must not apply inherited sanctions");
         assertEquals(before, outboxKeys());
-        assertEquals(1, store().observeConnectedAlts(pair.alt(), now, false).inheritedSanctions());
-        assertDerivedState(pair, ACTIVE_STATUS, revision);
-        assertDerivedEventCount(pair, INHERITED_EVENT, count);
-        assertOriginalSanctionActive(pair.sanction());
-        String key = "inherit:" + pair.alt() + ":" + pair.sanction() + ":reactivate:" + revision;
+        assertEquals(1, store().observeConnectedAlts(alt, now, false).inheritedSanctions());
+        assertDerivedState(alt, sanction, ACTIVE_STATUS, revision);
+        assertDerivedEventCount(alt, sanction, INHERITED_EVENT, count);
+        assertOriginalSanctionActive(sanction);
+        String key = "inherit:" + alt + ":" + sanction + ":reactivate:" + revision;
         Set<String> network = new HashSet<>(before.network());
         network.add(key + NETWORK_SUFFIX);
         Set<String> discord = new HashSet<>(before.discord());
@@ -348,7 +347,7 @@ class NetworkIdentityStoreIntegrationTest {
         discord.add(key + ":alt-review");
         OutboxKeys after = new OutboxKeys(network, discord);
         assertEquals(after, outboxKeys());
-        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(1), false).inheritedSanctions());
+        assertEquals(0, store().observeConnectedAlts(alt, now.plusSeconds(1), false).inheritedSanctions());
         assertEquals(after, outboxKeys(), "replay must not duplicate enforcement");
     }
 
@@ -401,11 +400,15 @@ class NetworkIdentityStoreIntegrationTest {
     }
 
     private UUID derivedSanctionId(VerifiedPair pair) throws SQLException {
+        return derivedSanctionId(pair.alt(), pair.sanction());
+    }
+
+    private UUID derivedSanctionId(UUID alt, UUID sanction) throws SQLException {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement statement = connection.prepareStatement(
                      "SELECT sanction_id FROM sanctions WHERE target_id = ? AND inherited_from = ?")) {
-            statement.setBytes(1, MariaDbIntegrationSupport.uuidBytes(pair.alt()));
-            statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(pair.sanction()));
+            statement.setBytes(1, MariaDbIntegrationSupport.uuidBytes(alt));
+            statement.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet rows = statement.executeQuery()) {
                 assertTrue(rows.next());
                 ByteBuffer bytes = ByteBuffer.wrap(rows.getBytes("sanction_id"));
@@ -486,12 +489,16 @@ class NetworkIdentityStoreIntegrationTest {
     }
 
     private void assertDerivedState(VerifiedPair pair, String status, long revision) throws SQLException {
+        assertDerivedState(pair.alt(), pair.sanction(), status, revision);
+    }
+
+    private void assertDerivedState(UUID alt, UUID sanction, String status, long revision) throws SQLException {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement state = connection.prepareStatement("""
                     SELECT status, revision FROM sanctions WHERE target_id = ? AND inherited_from = ?
                     """)) {
-            state.setBytes(1, MariaDbIntegrationSupport.uuidBytes(pair.alt()));
-            state.setBytes(2, MariaDbIntegrationSupport.uuidBytes(pair.sanction()));
+            state.setBytes(1, MariaDbIntegrationSupport.uuidBytes(alt));
+            state.setBytes(2, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet rows = state.executeQuery()) {
                 assertTrue(rows.next());
                 assertEquals(status, rows.getString(STATUS_COLUMN));
@@ -531,6 +538,10 @@ class NetworkIdentityStoreIntegrationTest {
     }
 
     private void assertDerivedEventCount(VerifiedPair pair, String eventType, int expected) throws SQLException {
+        assertDerivedEventCount(pair.alt(), pair.sanction(), eventType, expected);
+    }
+
+    private void assertDerivedEventCount(UUID alt, UUID sanction, String eventType, int expected) throws SQLException {
         try (Connection connection = dataSource.getConnection();
              PreparedStatement events = connection.prepareStatement("""
                     SELECT COUNT(*) AS total, COUNT(DISTINCT idempotency_key) AS unique_keys
@@ -539,8 +550,8 @@ class NetworkIdentityStoreIntegrationTest {
                       SELECT sanction_id FROM sanctions WHERE target_id = ? AND inherited_from = ?)
                     """)) {
             events.setString(1, eventType);
-            events.setBytes(2, MariaDbIntegrationSupport.uuidBytes(pair.alt()));
-            events.setBytes(3, MariaDbIntegrationSupport.uuidBytes(pair.sanction()));
+            events.setBytes(2, MariaDbIntegrationSupport.uuidBytes(alt));
+            events.setBytes(3, MariaDbIntegrationSupport.uuidBytes(sanction));
             try (ResultSet rows = events.executeQuery()) {
                 assertTrue(rows.next());
                 assertEquals(expected, rows.getInt("total"));
