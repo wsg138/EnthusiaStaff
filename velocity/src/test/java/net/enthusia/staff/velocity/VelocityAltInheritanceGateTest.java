@@ -181,7 +181,8 @@ class VelocityAltInheritanceGateTest {
     }
 
     private static <T> T proxy(Class<T> type, InvocationHandler handler) {
-        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type}, handler));
+        return type.cast(Proxy.newProxyInstance(Thread.currentThread().getContextClassLoader(),
+                new Class<?>[]{type}, handler));
     }
 
     private record Fixture(EnthusiaStaffVelocityPlugin plugin, Player player, List<String> calls) {
