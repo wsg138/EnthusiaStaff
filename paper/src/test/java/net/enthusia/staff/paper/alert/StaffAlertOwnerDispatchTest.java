@@ -109,17 +109,30 @@ class StaffAlertOwnerDispatchTest {
     }
 
     @Test
-    void economyConfiscationAndAuthorityAlertsUseSharedOwnerFanout() throws Exception {
+    void staffAlertsUseSharedOwnerFanout() throws Exception {
         String root = "src/main/java/net/enthusia/staff/paper/";
         for (String file : List.of("economy/EconomyCoordinator.java",
                 "inventory/ConfiscationCoordinator.java",
                 "inventory/InventoryCoordinator.java",
-                "auth/DiscordStaffAuthorityEndpoint.java")) {
+                "auth/DiscordStaffAuthorityEndpoint.java",
+                "automod/AutomodListener.java")) {
             String source = Files.readString(Path.of(root + file));
             assertTrue(source.contains("StaffAlertOwnerDispatch.alert("), file);
             assertFalse(source.contains(".filter(player -> player.hasPermission(\"enthusiastaff.alerts\"))"), file);
             assertFalse(source.contains(".filter(player -> PaperStaffRankResolver.resolve(player::hasPermission)"), file);
         }
+    }
+
+    @Test
+    void automodUsesPlayerOwnerFeedbackAndCapturesUuidBeforeStorageWorker() throws Exception {
+        String source = Files.readString(Path.of(
+                "src/main/java/net/enthusia/staff/paper/automod/AutomodListener.java"));
+        assertTrue(source.contains("new PlayerMessageDispatcher(plugin)"));
+        assertTrue(source.contains("messages.send(sender, StaffMessageStyle.style(Component.text(message)))"));
+        assertFalse(source.contains("sender.sendMessage("));
+        assertTrue(source.contains("UUID playerId = player.getUniqueId();"));
+        assertTrue(source.contains("workers.execute(() -> createCase(playerId))"));
+        assertFalse(source.contains("createCase(player.getUniqueId())"));
     }
 
     private static Player player() {
