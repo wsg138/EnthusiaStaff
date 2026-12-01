@@ -1,5 +1,6 @@
 package net.enthusia.staff.integration;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
@@ -50,6 +51,7 @@ import net.enthusia.staff.persistence.JdbcDiscordModerationPersistenceStore;
 import net.enthusia.staff.persistence.JdbcNetworkIdentityStore;
 import net.enthusia.staff.persistence.MariaDb;
 import net.enthusia.staff.persistence.MariaDbRuntime;
+import net.enthusia.staff.persistence.ModerationPersistenceException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -151,23 +153,7 @@ class NetworkIdentityStoreIntegrationTest {
         assertEquals(0, duplicate.inheritedSanctions());
         assertEquals(1, inheritedSanctionCount(joining, sourceSanction));
         assertEquals(expiration, inheritedExpiration(joining, sourceSanction));
-        try (Connection connection = dataSource.getConnection();
-             PreparedStatement statement = connection.prepareStatement("""
-                    SELECT message_type, payload_json FROM network_outbox
-                    WHERE idempotency_key = ?
-                    """)) {
-            statement.setString(1, "inherit:" + joining + ":" + sourceSanction + NETWORK_SUFFIX);
-            try (ResultSet row = statement.executeQuery()) {
-                assertTrue(row.next(), "inherited sanctions must emit online effects, not only cache refresh");
-                assertEquals("PUNISHMENT_CREATED", row.getString("message_type"));
-                var payload = new ObjectMapper().readTree(row.getString("payload_json"));
-                assertEquals(joining.toString(), payload.path("targetId").asText());
-                assertEquals("BAN", payload.path("sanctionTypes").get(0).asText());
-                assertTrue(payload.has("issuedAt"));
-                assertTrue(payload.has("publicReason"));
-                assertFalse(payload.has("rawIp"));
-            }
-        }
+        assertInheritedNetworkPayload("inherit:" + joining + ":" + sourceSanction + NETWORK_SUFFIX, joining);
         assertTrue(store.setRelationship(source, joining, AltRelationshipState.SHARED_HOUSEHOLD,
                 actor, now.plusSeconds(8), "Later verified separate household members"));
         try (Connection connection = dataSource.getConnection();
@@ -180,6 +166,27 @@ class NetworkIdentityStoreIntegrationTest {
                 assertTrue(result.next());
                 assertEquals(REVOKED_STATUS, result.getString(STATUS_COLUMN),
                         "verified household exception must reverse existing inherited ban");
+            }
+        }
+    }
+
+    private void assertInheritedNetworkPayload(String key, UUID target) throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             PreparedStatement statement = connection.prepareStatement("""
+                    SELECT message_type, payload_json FROM network_outbox
+                    WHERE idempotency_key = ?
+                    """)) {
+            statement.setString(1, key);
+            try (ResultSet row = statement.executeQuery()) {
+                assertTrue(row.next(), "inherited sanctions must emit online effects, not only cache refresh");
+                assertEquals("PUNISHMENT_CREATED", row.getString("message_type"));
+                var payload = assertDoesNotThrow(() -> new ObjectMapper().readTree(row.getString("payload_json")));
+                assertEquals(target.toString(), payload.path("targetId").asText());
+                assertEquals("BAN", payload.path("sanctionTypes").get(0).asText());
+                assertTrue(payload.has("issuedAt"));
+                assertTrue(payload.has("publicReason"));
+                assertFalse(payload.has("rawIp"));
+                assertFalse(row.next());
             }
         }
     }
@@ -258,6 +265,10 @@ class NetworkIdentityStoreIntegrationTest {
     void verifiedDiscordUnlinkAtomicallyRevokesUnsupportedInheritedBanAndEmitsEffects() throws SQLException {
         Instant now = Instant.parse("2026-10-10T21:00:00Z");
         VerifiedPair pair = verifiedPair(now, "ALTLINKUNLINK001", "Unlink", "18446744073709550071");
+        OutboxKeys before = outboxKeys();
+        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(1), true).inheritedSanctions());
+        assertEquals(0, inheritedSanctionCount(pair.alt(), pair.sanction()));
+        assertEquals(before, outboxKeys());
         assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
         assertEquals(1, inheritedSanctionCount(pair.alt(), pair.sanction()));
 
@@ -267,17 +278,68 @@ class NetworkIdentityStoreIntegrationTest {
         assertTrue(pair.accounts().currentLink(pair.alt()).isEmpty());
         assertDerivedState(pair, REVOKED_STATUS, 1);
         assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 1);
+        assertOutboxRevocations(1);
+        assertOriginalSanctionActive(pair.sanction());
         assertTrue(pair.accounts().unlink(pair.discord(), pair.alt(), pair.altRevision(),
                 "unlink-derived-" + pair.alt(), now.plusSeconds(3)).replayed());
         assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(4), false).inheritedSanctions());
 
-        relinkAltAndInherit(pair, now.plusSeconds(5));
-        assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(7), false).inheritedSanctions());
-        assertDerivedState(pair, ACTIVE_STATUS, 2);
-        assertDerivedEventCount(pair, INHERITED_EVENT, 2);
+        pair.accounts().link(pair.discord(), pair.alt(), DiscordMinecraftLinkSource.STAFF_RECOVERY,
+                "unlink-relink-" + pair.alt(), now.plusSeconds(5));
+        assertReactivation(pair.alt(), pair.sanction(), now.plusSeconds(6), 2, 2);
+        assertOutboxRevocations(1);
 
         manuallyRevoke(pair, now.plusSeconds(8), now.plusSeconds(8), UUID.randomUUID());
         assertVerifiedReactivation(pair, now.plusSeconds(9), 4, 3);
+    }
+
+    @Test
+    void reassignmentRollsBackLinkSanctionAndBothOutboxesWhenDiscordDeliveryInsertFails() throws SQLException {
+        Instant now = Instant.parse("2026-10-10T21:15:00Z");
+        VerifiedPair pair = verifiedPair(now, "0000000000000080", "Rollback", "18446744073709550080");
+        var replacement = new DiscordUserId("18446744073709550081");
+        assertEquals(1, store().observeConnectedAlts(pair.alt(), now.plusSeconds(2), false).inheritedSanctions());
+        OutboxKeys before = outboxKeys();
+        String operation = "reassign-rollback-" + pair.alt();
+        Instant reassignedAt = now.plusSeconds(3);
+        forceDiscordOutboxFailure();
+        try {
+            assertThrows(ModerationPersistenceException.class, () -> pair.accounts().reassign(
+                    replacement, pair.alt(), Optional.empty(), operation, reassignedAt));
+            assertEquals(pair.discord(), pair.accounts().currentLink(pair.alt()).orElseThrow().link().discordUserId());
+            assertEquals(pair.altRevision(), pair.accounts().currentLink(pair.alt()).orElseThrow().revision());
+            assertDerivedState(pair, ACTIVE_STATUS, 0);
+            assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 0);
+            assertEquals(before, outboxKeys());
+        } finally {
+            dropDiscordOutboxFailure();
+        }
+        pair.accounts().reassign(replacement, pair.alt(), Optional.empty(), operation, reassignedAt);
+        assertEquals(replacement, pair.accounts().currentLink(pair.alt()).orElseThrow().link().discordUserId());
+        assertDerivedState(pair, REVOKED_STATUS, 1);
+        assertOriginalSanctionActive(pair.sanction());
+        assertOutboxRevocations(1);
+        OutboxKeys after = outboxKeys();
+        pair.accounts().reassign(replacement, pair.alt(), Optional.empty(), operation, reassignedAt);
+        assertEquals(after, outboxKeys());
+        assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 1);
+    }
+
+    private void forceDiscordOutboxFailure() throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             java.sql.Statement statement = connection.createStatement()) {
+            statement.executeUpdate("""
+                    CREATE TRIGGER fail_verified_reassignment_outbox BEFORE INSERT ON discord_outbox
+                    FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced reconciliation outbox failure'
+                    """);
+        }
+    }
+
+    private void dropDiscordOutboxFailure() throws SQLException {
+        try (Connection connection = dataSource.getConnection();
+             java.sql.Statement statement = connection.createStatement()) {
+            statement.executeUpdate("DROP TRIGGER IF EXISTS fail_verified_reassignment_outbox");
+        }
     }
 
     @Test
@@ -335,6 +397,8 @@ class NetworkIdentityStoreIntegrationTest {
         assertEquals(0, store().observeConnectedAlts(alt, now, true).inheritedSanctions(),
                 "suppressed observations must not apply inherited sanctions");
         assertEquals(before, outboxKeys());
+        assertDerivedState(alt, sanction, REVOKED_STATUS, revision - 1);
+        assertDerivedEventCount(alt, sanction, INHERITED_EVENT, count - 1);
         assertEquals(1, store().observeConnectedAlts(alt, now, false).inheritedSanctions());
         assertDerivedState(alt, sanction, ACTIVE_STATUS, revision);
         assertDerivedEventCount(alt, sanction, INHERITED_EVENT, count);
@@ -347,6 +411,7 @@ class NetworkIdentityStoreIntegrationTest {
         discord.add(key + ":alt-review");
         OutboxKeys after = new OutboxKeys(network, discord);
         assertEquals(after, outboxKeys());
+        assertInheritedNetworkPayload(key + NETWORK_SUFFIX, alt);
         assertEquals(0, store().observeConnectedAlts(alt, now.plusSeconds(1), false).inheritedSanctions());
         assertEquals(after, outboxKeys(), "replay must not duplicate enforcement");
     }
