@@ -66,6 +66,7 @@ class NetworkIdentityStoreIntegrationTest {
     private static final String ALT_EXCEPTION_PREFIX = "alt-exception:";
     private static final String STATUS_COLUMN = "status";
     private static final String ACTIVE_STATUS = "ACTIVE";
+    private static final String LINK_REVOKED_EVENT = "DISCORD_LINK_SANCTION_REVOKED";
     private static final String REVOKED_STATUS = "REVOKED";
     private static final String INHERITED_EVENT = "INHERITED";
     private static final String NETWORK_SUFFIX = ":network";
@@ -277,7 +278,7 @@ class NetworkIdentityStoreIntegrationTest {
         assertTrue(result.link().unlinkedAt().isPresent());
         assertTrue(pair.accounts().currentLink(pair.alt()).isEmpty());
         assertDerivedState(pair, REVOKED_STATUS, 1);
-        assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 1);
+        assertDerivedEventCount(pair, LINK_REVOKED_EVENT, 1);
         assertOutboxRevocations(1);
         assertOriginalSanctionActive(pair.sanction());
         assertTrue(pair.accounts().unlink(pair.discord(), pair.alt(), pair.altRevision(),
@@ -309,7 +310,7 @@ class NetworkIdentityStoreIntegrationTest {
             assertEquals(pair.discord(), pair.accounts().currentLink(pair.alt()).orElseThrow().link().discordUserId());
             assertEquals(pair.altRevision(), pair.accounts().currentLink(pair.alt()).orElseThrow().revision());
             assertDerivedState(pair, ACTIVE_STATUS, 0);
-            assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 0);
+            assertDerivedEventCount(pair, LINK_REVOKED_EVENT, 0);
             assertEquals(before, outboxKeys());
         } finally {
             dropDiscordOutboxFailure();
@@ -322,7 +323,7 @@ class NetworkIdentityStoreIntegrationTest {
         OutboxKeys after = outboxKeys();
         pair.accounts().reassign(replacement, pair.alt(), Optional.empty(), operation, reassignedAt);
         assertEquals(after, outboxKeys());
-        assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 1);
+        assertDerivedEventCount(pair, LINK_REVOKED_EVENT, 1);
     }
 
     private void forceDiscordOutboxFailure() throws SQLException {
@@ -549,7 +550,7 @@ class NetworkIdentityStoreIntegrationTest {
         assertTrue(pair.accounts().currentLink(pair.alt()).isEmpty());
 
         assertDerivedState(pair, REVOKED_STATUS, 3);
-        assertDerivedEventCount(pair, "DISCORD_LINK_SANCTION_REVOKED", 2);
+        assertDerivedEventCount(pair, LINK_REVOKED_EVENT, 2);
         assertEquals(0, store().observeConnectedAlts(pair.alt(), now.plusSeconds(7), false).inheritedSanctions());
     }
 
@@ -680,7 +681,7 @@ class NetworkIdentityStoreIntegrationTest {
             event.setBytes(2, MariaDbIntegrationSupport.uuidBytes(pair.sanction()));
             try (ResultSet rows = event.executeQuery()) {
                 assertTrue(rows.next());
-                assertEquals("DISCORD_LINK_SANCTION_REVOKED", rows.getString("event_type"));
+                assertEquals(LINK_REVOKED_EVENT, rows.getString("event_type"));
             }
         }
     }
