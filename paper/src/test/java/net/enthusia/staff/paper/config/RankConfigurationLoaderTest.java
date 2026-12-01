@@ -99,6 +99,12 @@ class RankConfigurationLoaderTest {
     }
 
     @Test
+    void rejectsSecondYamlDocumentInsteadOfSilentlyValidatingOnlyTheFirst() {
+        invalid(valid() + "\n---\nschema-version: 999\nranks: {}\n", "parse");
+        invalid(valid() + "\n---\n" + valid(), "parse");
+    }
+
+    @Test
     void rejectsUnsafeCrossBranchInheritanceAndSystemGrants() {
         assertAll(() -> {
             invalid(valid().replace("  MOD:\n    inherits: [HELPER]",
