@@ -26,8 +26,6 @@ import java.security.SecureRandom;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneOffset;
-import java.time.format.DateTimeFormatter;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -97,7 +95,7 @@ import org.slf4j.Logger;
 @Plugin(
         id = "enthusiastaff",
         name = "EnthusiaStaff",
-        version = "0.1.0-SNAPSHOT",
+        version = "0.1.1",
         description = "Enthusia Network staff and moderation runtime for Velocity",
         authors = {"P2wn"},
         dependencies = {
@@ -106,7 +104,6 @@ import org.slf4j.Logger;
         }
 )
 public final class EnthusiaStaffVelocityPlugin {
-    private static final DateTimeFormatter TIMESTAMP = DateTimeFormatter.ISO_OFFSET_DATE_TIME.withZone(ZoneOffset.UTC);
     private static final Set<SanctionType> LOGIN_BLOCKS = Set.of(
             SanctionType.BAN, SanctionType.NETWORK_BAN, SanctionType.NETWORK_IDENTITY_BAN
     );
@@ -171,6 +168,11 @@ public final class EnthusiaStaffVelocityPlugin {
     private volatile NetworkIdentityProtector networkIdentityProtector;
     private volatile boolean activeAuthorityObserved;
     private volatile ScheduledTask operationalStateTask;
+    private volatile ScheduledTask onlineAltReconciliationTask;
+    private final java.util.concurrent.atomic.AtomicBoolean onlineAltReconcileRunning =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicInteger onlineAltReconcileCursor =
+            new java.util.concurrent.atomic.AtomicInteger();
     private volatile PersistentChannelServer channelServer;
     private volatile VelocityChatBridgeRelay chatBridgeRelay;
     private volatile VelocityChatArtifactRelay chatArtifactRelay;
@@ -322,6 +324,8 @@ public final class EnthusiaStaffVelocityPlugin {
         }
         cancelScheduledTask("operational state refresh", operationalStateTask);
         operationalStateTask = null;
+        cancelScheduledTask("online alt reconciliation", onlineAltReconciliationTask);
+        onlineAltReconciliationTask = null;
         closeOutboxWorker();
         closeDiscordWorker();
         cancelScheduledTask("website maintenance", websiteMaintenanceTask);
@@ -497,6 +501,10 @@ public final class EnthusiaStaffVelocityPlugin {
         operationalStateTask = proxy.getScheduler().buildTask(this, this::refreshOperationalState)
                 .repeat(5, TimeUnit.SECONDS)
                 .schedule();
+        onlineAltReconciliationTask = proxy.getScheduler()
+                .buildTask(this, this::queueOnlineAltReconciliation)
+                .delay(15, TimeUnit.SECONDS)
+                .repeat(15, TimeUnit.SECONDS).schedule();
         initializeShadowMigrationSchedule(loaded);
         logger.info("MariaDB verified; Velocity moderation authority is {}", state.mode());
     }
@@ -537,6 +545,8 @@ public final class EnthusiaStaffVelocityPlugin {
     private void cleanupFailedInitialization(MariaDbRuntime opened) {
         cancelScheduledTask("failed operational state refresh", operationalStateTask);
         operationalStateTask = null;
+        cancelScheduledTask("failed online alt reconciliation", onlineAltReconciliationTask);
+        onlineAltReconciliationTask = null;
         cancelScheduledTask("failed website maintenance", websiteMaintenanceTask);
         websiteMaintenanceTask = null;
         cancelScheduledTask("failed shadow migration", shadowMigrationTask);
@@ -811,6 +821,7 @@ public final class EnthusiaStaffVelocityPlugin {
                 peerKeys.put(serverId, secretFromEnvironment(environment)));
         final Set<String> requiredBackends;
         try {
+            VelocityChannelPeerPolicy.validateIndependentStaffBotSecrets(peerKeys);
             requiredBackends = VelocityChannelPeerPolicy.requiredPaperBackends(peerKeys.keySet());
             VelocityChannelPeerPolicy.validateProxyIdentity(loaded.channelProxyId(), peerKeys.keySet());
         } catch (IllegalArgumentException exception) {
@@ -847,7 +858,7 @@ public final class EnthusiaStaffVelocityPlugin {
             inboundRelay.bind(server);
             healthRelay.bind(server);
             channelServer = server;
-            if (peerKeys.containsKey(VelocityStaffBotChatSink.PEER_ID)) {
+            if (peerKeys.keySet().stream().anyMatch(VelocityStaffBotPeerRoute::isStaffBotPeer)) {
                 chatBridgeSinkRegistration = relay.installSink(new VelocityStaffBotChatSink(server));
                 chatArtifactSinkRegistration = artifactRelay.installSink(
                         new VelocityStaffBotChatArtifactSink(server));
@@ -1043,7 +1054,10 @@ public final class EnthusiaStaffVelocityPlugin {
                         apiClock,
                         WebsiteReviewerAuthority.production(logger),
                         new PolicyV2PublicWebsiteView(new JdbcPolicyV2Store(runtime.dataSource()))
-                ),
+                ).withAccounts(new WebsiteAccountReader(runtime.dataSource(), apiClock, discordId ->
+                        net.enthusia.staff.domain.application.AccountLinkingService.issueFromDiscord(
+                                apiClock, new java.security.SecureRandom(), runtime.discordModerationPersistenceStore(),
+                                runtime.accountLinkingStore(), discordId))),
                 apiClock,
                 (message, failure) -> logger.error(message, failure)
         );
@@ -1125,6 +1139,57 @@ public final class EnthusiaStaffVelocityPlugin {
         }
     }
 
+    /**
+     * Rechecks only verified linked accounts and previously adjudicated high-confidence
+     * relationships while they remain online. Shared-network hints never trigger this path.
+     * A rotating 24-player batch prevents a full-network synchronous database scan.
+     */
+    private void queueOnlineAltReconciliation() {
+        if (authorityMode.get() != OperationalMode.ACTIVE || shuttingDown.get()
+                || configuration == null || !configuration.altInheritanceEnabled()
+                || networkIdentityStore == null
+                || !onlineAltReconcileRunning.compareAndSet(false, true)) {
+            return;
+        }
+        if (!submitWorker(() -> {
+            try {
+                reconcileOnlineAlts();
+            } finally {
+                onlineAltReconcileRunning.set(false);
+            }
+        })) {
+            onlineAltReconcileRunning.set(false);
+        }
+    }
+
+    private void reconcileOnlineAlts() {
+        NetworkIdentityStore store = networkIdentityStore;
+        if (store == null || configuration == null || !configuration.altInheritanceEnabled()
+                || authorityMode.get() != OperationalMode.ACTIVE || shuttingDown.get()) {
+            return;
+        }
+        List<UUID> players = proxy.getAllPlayers().stream()
+                .map(com.velocitypowered.api.proxy.Player::getUniqueId)
+                .sorted().toList();
+        if (players.isEmpty()) {
+            return;
+        }
+        int start = Math.floorMod(onlineAltReconcileCursor.getAndAdd(24), players.size());
+        int count = Math.min(24, players.size());
+        Instant now = Clock.systemUTC().instant();
+        for (int index = 0; index < count && authorityMode.get() == OperationalMode.ACTIVE; index++) {
+            UUID id = players.get((start + index) % players.size());
+            try {
+                store.observeConnectedAlts(id, now, false);
+            } catch (RuntimeException exception) {
+                health.update(OperationalMode.DEGRADED,
+                        Map.of("alt-reconciliation", "Online identity reconciliation failed"));
+                logger.warn("Unable to reconcile current authoritative alt sanctions", exception);
+                return;
+            }
+        }
+    }
+
     private void enforceLogin(LoginEvent event) {
         OperationalMode current = authorityMode.get();
         if (!recordPlayerAndNetworkIdentitySafely(event, current)) {
@@ -1168,17 +1233,17 @@ public final class EnthusiaStaffVelocityPlugin {
             return;
         }
         try {
+            Instant now = Clock.systemUTC().instant();
             List<ActiveSanction> sanctions = lookup.activeFor(
-                    event.getPlayer().getUniqueId(), LOGIN_BLOCKS, Clock.systemUTC().instant()
+                    event.getPlayer().getUniqueId(), LOGIN_BLOCKS, now
             );
             if (!sanctions.isEmpty()) {
                 ActiveSanction sanction = sanctions.getFirst();
-                String expiration = sanction.expiresAt().map(TIMESTAMP::format).orElse("Permanent");
-                event.setResult(ResultedEvent.ComponentResult.denied(Component.text(
-                        "Network access denied\nCase: " + sanction.caseId() + "\nReason: "
-                                + sanction.publicReason() + "\nExpires: " + expiration
-                                + appealInstructions(sanction)
-                )));
+                event.setResult(ResultedEvent.ComponentResult.denied(
+                        VelocityPunishmentDisconnectRenderer.render(
+                                sanction, now, appealsUrl(), appealCode(sanction)
+                        )
+                ));
             }
         } catch (RuntimeException exception) {
             activeAuthorityObserved = true;
@@ -1201,11 +1266,16 @@ public final class EnthusiaStaffVelocityPlugin {
         directory.recordSeen(playerId, event.getPlayer().getUsername(), PlayerPlatform.JAVA, loaded.serverId(), now);
         NetworkIdentityStore identityStore = networkIdentityStore;
         NetworkIdentityProtector protector = networkIdentityProtector;
-        if (identityStore == null || protector == null) {
+        if (identityStore == null || !loaded.altInheritanceEnabled()) {
+            return;
+        }
+        boolean suppressEvidence = current != OperationalMode.ACTIVE;
+        // Verified Discord peers and manual high-confidence alts work even with IP matching disabled.
+        identityStore.observeConnectedAlts(playerId, now, suppressEvidence);
+        if (protector == null) {
             return;
         }
         byte[] rawAddress = event.getPlayer().getRemoteAddress().getAddress().getAddress();
-        boolean suppressEvidence = current != OperationalMode.ACTIVE;
         try {
             identityStore.observeAndInherit(playerId, protector.protect(rawAddress), now, suppressEvidence);
         } finally {
@@ -1868,18 +1938,17 @@ public final class EnthusiaStaffVelocityPlugin {
         return loaded == null ? "https://enthusia.net/appeals" : loaded.appealsUrl();
     }
 
-    private String appealInstructions(ActiveSanction sanction) {
+    private Optional<String> appealCode(ActiveSanction sanction) {
         WebsiteModerationStore store = websiteModerationStore;
         if (store == null) {
-            return "\nAppeal: " + appealsUrl();
+            return Optional.empty();
         }
         try {
             return store.codeForSanction(sanction.sanctionId(), Clock.systemUTC().instant())
-                    .map(code -> "\nAppeal: " + appealsUrl() + "\nPunishment code: " + code.code())
-                    .orElse("\nAppeal: " + appealsUrl());
+                    .map(PunishmentCodeDisplay::code);
         } catch (RuntimeException exception) {
             logger.error("A punishment code could not be prepared for a denied login", exception);
-            return "\nAppeal: " + appealsUrl();
+            return Optional.empty();
         }
     }
 

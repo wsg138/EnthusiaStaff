@@ -45,6 +45,7 @@ import net.enthusia.staff.paper.command.StaffApiCommand;
 import net.enthusia.staff.paper.command.StaffChatCommand;
 import net.enthusia.staff.paper.command.StaffInventoryCommand;
 import net.enthusia.staff.paper.command.StaffModeCommand;
+import net.enthusia.staff.paper.command.StaffSessionInspectionCommand;
 import net.enthusia.staff.paper.command.StaffModeVanishEntryCoordinator;
 import net.enthusia.staff.paper.command.StaffWhoCommand;
 import net.enthusia.staff.paper.command.VanishCommand;
@@ -236,8 +237,10 @@ final class PaperCommandRegistrar {
         Supplier<CaseLookup> cases = storage(PaperStorageBindings::caseLookup);
         AuthorizationPolicy activeAuthorization = activeAuthorization();
         SanctionChangeGuiController changeGui = new SanctionChangeGuiController(
-                plugin(), clock(), writeMode(), changes, players, cases,
-                storage(PaperStorageBindings::caseReviewStore), activeAuthorization, workers()
+                plugin(), clock(), writeMode(), changes,
+                new SanctionChangeGuiController.Stores(
+                        players, cases, storage(PaperStorageBindings::caseReviewStore)
+                ), activeAuthorization, workers()
         );
         plugin().getServer().getPluginManager().registerEvents(changeGui, plugin());
         SanctionChangeCommand command = new SanctionChangeCommand(
@@ -266,6 +269,8 @@ final class PaperCommandRegistrar {
                 workers()
         );
         bindCompleting("report", report, report);
+        plugin().getServer().getPluginManager().registerEvents(report.reasonMenu(), plugin());
+        plugin().getServer().getPluginManager().registerEvents(report, plugin());
         ClientCommand client = new ClientCommand(
                 plugin(), dependencies.evidence().clientEvidence(),
                 storage(PaperStorageBindings::clientEvidenceStore), workers()
@@ -279,7 +284,8 @@ final class PaperCommandRegistrar {
                 workers()
         );
         plugin().getServer().getPluginManager().registerEvents(reportGui, plugin());
-        ReportsCommand reports = new ReportsCommand(plugin(), clock(), activeReportStore, workers(), reportGui);
+        ReportsCommand reports = new ReportsCommand(plugin(), clock(), activeReportStore,
+                storage(PaperStorageBindings::playerDirectory), workers(), reportGui);
         bindCompleting("reports", reports, reports);
     }
 
@@ -306,6 +312,10 @@ final class PaperCommandRegistrar {
                 dependencies.players().vanish()
         );
         bindCompleting("staff", staffMode, staffMode);
+        bind("staffsession", new StaffSessionInspectionCommand(
+                storage(PaperStorageBindings::staffSessionStore), workers(),
+                task -> plugin().getServer().getGlobalRegionScheduler().execute(plugin(), task),
+                clock(), dependencies.environment().serverId()));
         bind("staffinv", new StaffInventoryCommand(dependencies.players().staffMode()));
         VanishCommand vanish = new VanishCommand(writeMode(), dependencies.players().vanish());
         vanish.configureMessages(MessageConfigurationRuntime::catalog);

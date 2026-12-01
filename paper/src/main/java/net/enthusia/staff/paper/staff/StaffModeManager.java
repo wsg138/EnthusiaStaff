@@ -36,6 +36,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
@@ -45,10 +46,14 @@ import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
+import org.bukkit.event.player.PlayerExpChangeEvent;
+import com.destroystokyo.paper.event.player.PlayerPickupExperienceEvent;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.ItemMeta;
 import org.bukkit.persistence.PersistentDataContainer;
 import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.java.JavaPlugin;
 
 public final class StaffModeManager implements Listener {
@@ -56,7 +61,7 @@ public final class StaffModeManager implements Listener {
     public static final String UNRESTRICTED_PERMISSION = "enthusiastaff.identity.unrestricted";
     private static final String RANK_REMOVED_MESSAGE =
             "Your explicit staff rank is no longer assigned; restoring your saved state.";
-    private final JavaPlugin plugin;
+    private final Plugin plugin;
     private final Clock clock;
     private final Instant runtimeStartedAt;
     private final String serverId;
@@ -72,6 +77,7 @@ public final class StaffModeManager implements Listener {
     private final Map<UUID, StaffSessionSnapshot> pendingLocalSessions = new ConcurrentHashMap<>();
     private final Map<UUID, StaffRank> ranks = new ConcurrentHashMap<>();
     private final Map<UUID, String> toolSessions = new ConcurrentHashMap<>();
+    private final Map<UUID, UUID> closedToolCleanups = new ConcurrentHashMap<>();
     private final Map<UUID, Boolean> toolInventoryPreferences = new ConcurrentHashMap<>();
     private final java.util.Set<UUID> toolPreferenceWrites = ConcurrentHashMap.newKeySet();
     private final java.util.Set<UUID> unrestrictedIdentities = ConcurrentHashMap.newKeySet();
@@ -80,7 +86,8 @@ public final class StaffModeManager implements Listener {
     private final StaffModeRecoveryGate recoveryGate = new StaffModeRecoveryGate(transitions);
     private final java.util.Set<UUID> profileApplications = ConcurrentHashMap.newKeySet();
     private final java.util.Set<UUID> snapshotRestorations = ConcurrentHashMap.newKeySet();
-    private final java.util.Set<UUID> pendingRankChecks = ConcurrentHashMap.newKeySet();
+    private final java.util.concurrent.ConcurrentMap<UUID, Object> pendingRankChecks =
+            new ConcurrentHashMap<>();
     private final java.util.Set<UUID> scheduledRecoveryRetries = ConcurrentHashMap.newKeySet();
     private final StaffModeHandoffIntentRegistry handoffResumes;
     private final StaffModeSourceHandoffRegistry sourceHandoffs = new StaffModeSourceHandoffRegistry();
@@ -101,6 +108,17 @@ public final class StaffModeManager implements Listener {
 
     public StaffModeManager(
             JavaPlugin plugin,
+            Clock clock,
+            String serverId,
+            Supplier<StaffSessionStore> store,
+            Supplier<StaffPreferenceStore> preferences,
+            ExecutorService workers
+    ) {
+        this((Plugin) plugin, clock, serverId, store, preferences, workers);
+    }
+
+    StaffModeManager(
+            Plugin plugin,
             Clock clock,
             String serverId,
             Supplier<StaffSessionStore> store,
@@ -251,6 +269,28 @@ public final class StaffModeManager implements Listener {
     }
 
     /**
+     * Logs a successfully committed vanish state transition without requiring
+     * an online player callback. Runs from VanishManager's persistence worker;
+     * actor identity was captured on the player owner thread before dispatch.
+     */
+    public void logCommittedVisibilityTransition(
+            UUID playerId, String playerName, StaffRank rank, boolean vanished
+    ) {
+        net.enthusia.staff.paper.audit.StaffActionLogger logger = actionLogger;
+        if (logger == null) {
+            return;
+        }
+        try {
+            logger.recordStaffAction(playerId, playerName, rank, vanished,
+                    authorityActive(playerId),
+                    vanished ? "vanish-enabled" : "vanish-disabled",
+                    "durable-visibility-transition");
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(Level.WARNING, "Committed vanish transition audit failed", exception);
+        }
+    }
+
+    /**
      * Writes one staff-action audit line for an allowed on-duty world/inventory interaction
      * (Mod logged-not-blocked, Developer/Admin/Founder unrestricted-but-logged). Never throws.
      */
@@ -262,7 +302,8 @@ public final class StaffModeManager implements Listener {
         }
     }
 
-    private static String describe(ItemStack item) {
+    // Shared with the protected-container audit to retain material/count without NBT.
+    static String describe(ItemStack item) {
         if (item == null || item.getType().isAir()) {
             return "empty";
         }
@@ -338,27 +379,42 @@ public final class StaffModeManager implements Listener {
         }
         plugin.getServer().getGlobalRegionScheduler().runAtFixedRate(plugin, task -> {
             for (UUID playerId : active.keySet()) {
-                if (!pendingRankChecks.add(playerId)) {
+                Object ticket = beginRankCheck(playerId);
+                if (ticket == null) {
                     continue;
                 }
-                onEntity(
-                        playerId,
-                        player -> {
-                            try {
-                                reconcileActiveRank(player);
-                            } finally {
-                                pendingRankChecks.remove(playerId);
-                            }
-                        },
-                        () -> pendingRankChecks.remove(playerId)
-                );
+                try {
+                    StaffRankReconciliationOwnerDispatcher.forward(
+                            playerId, ticket, pendingRankChecks, this::onEntity, this::reconcileActiveRank
+                    );
+                } catch (RuntimeException failure) {
+                    // One retiring player's scheduler must not terminate the periodic
+                    // rank/permission revocation sweep for all other online staff.
+                    plugin.getLogger().log(Level.WARNING,
+                            "Staff rank owner check could not be scheduled for " + playerId, failure);
+                }
             }
         }, 20L, 20L);
     }
 
+    /**
+     * Reserve one unique reconciliation ticket only when there is no in-flight
+     * check for this UUID. The compare-and-insert still handles concurrent
+     * quit/rejoin/retirement; the fast precheck avoids repeated allocations.
+     */
+    private Object beginRankCheck(UUID playerId) {
+        if (pendingRankChecks.containsKey(playerId)) {
+            return null;
+        }
+        Object ticket = new Object();
+        return pendingRankChecks.putIfAbsent(playerId, ticket) == null ? ticket : null;
+    }
     public void enter(Player player, StaffRank rank) {
         java.util.Objects.requireNonNull(rank, "rank");
         UUID playerId = player.getUniqueId();
+        if (retryHeldRecovery(player)) {
+            return;
+        }
         if (!transitions.add(playerId)) {
             player.sendMessage(StaffMessageStyle.style(Component.text("A staff-mode transition is already in progress.")));
             return;
@@ -427,6 +483,8 @@ public final class StaffModeManager implements Listener {
                 StaffModeActivationCoordinator.ActivationPath.INITIAL_ENTRY,
                 "");
         if (active.get(playerId) == session) {
+            logStaffAction(player, "staff-mode-entered",
+                    StaffModeLifecycleAudit.detail(session.sessionId(), "fresh-entry", "initial"));
             entryListener.accept(player);
             sendInventoryEntryMessage(player);
         }
@@ -434,6 +492,9 @@ public final class StaffModeManager implements Listener {
 
     public void exit(Player player) {
         UUID playerId = player.getUniqueId();
+        if (retryHeldRecovery(player)) {
+            return;
+        }
         StaffSessionSnapshot localSession = active.get(playerId);
         if (localSession == null
                 || localSession.state() != StaffSessionState.ACTIVE
@@ -450,6 +511,17 @@ public final class StaffModeManager implements Listener {
         beginDurableExit(playerId, "Staff mode exit");
     }
 
+    private boolean retryHeldRecovery(Player player) {
+        if (!recoveryGate.retryable(player.getUniqueId())) {
+            return false;
+        }
+        recover(player);
+        player.sendMessage(StaffMessageStyle.style(Component.text(
+                "Retrying your saved Staff Mode session; wait for recovery before toggling again."
+        )));
+        return true;
+    }
+
     // Handoff resume must snapshot the destination backend's native player state before
     // transferred vanish state is applied later in the same join event.
     @EventHandler(priority = EventPriority.LOWEST)
@@ -464,8 +536,9 @@ public final class StaffModeManager implements Listener {
                 player.sendMessage(StaffMessageStyle.style(Component.text(
                         "Staff Mode could not resume because your explicit staff rank is unavailable."
                 )));
-                return;
             }
+            // Rank loss cannot authorize a fresh entry, but it must not skip durable
+            // recovery of an existing detached or closing session.
             // PREPARE is only a fast-path hint. The source detach may still be committing,
             // so use durable recovery/rebind instead of a one-shot new Staff entry.
             recover(playerId, rank);
@@ -485,13 +558,14 @@ public final class StaffModeManager implements Listener {
     }
 
     public void recover(UUID playerId, StaffRank rankSnapshot) {
-        if (!recoveryGate.begin(playerId)) {
+        Object recoveryAttempt = recoveryGate.beginAttempt(playerId);
+        if (recoveryAttempt == null) {
             return;
         }
         if (!submit(() -> {
             StaffSessionStore loaded = store.get();
             if (loaded == null) {
-                recoveryGate.retry(playerId);
+                recoveryGate.retry(playerId, recoveryAttempt);
                 message(
                         playerId,
                         "Staff session storage is not ready; interaction remains blocked until startup recovery retries."
@@ -501,25 +575,19 @@ public final class StaffModeManager implements Listener {
             try {
                 StaffSessionSnapshot session = loaded.active(playerId).orElse(null);
                 if (session == null) {
-                    recoveryGate.clear(playerId);
-                    if (handoffGaps.contains(playerId) && rankSnapshot != null) {
-                        onEntity(
-                                playerId,
-                                current -> enter(current, rankSnapshot),
-                                () -> abandonHandoffGap(playerId)
-                        );
-                    }
+                    finishInactiveRecovery(playerId, rankSnapshot, recoveryAttempt);
                     return;
                 }
                 if (StaffSessionOwnership.detached(session.serverId())) {
-                    recoverDetachedSession(playerId, session, loaded);
+                    recoverDetachedSession(playerId, session, loaded, recoveryAttempt);
                     return;
                 }
                 if (!session.serverId().equalsIgnoreCase(serverId)) {
                     // A backend switch can race the source's quit/detach write. Do not turn
                     // that normal race into RECOVERY_REQUIRED or block the destination.
-                    recoveryGate.retry(playerId);
-                    scheduleRecoveryRetry(playerId);
+                    if (recoveryGate.retry(playerId, recoveryAttempt)) {
+                        scheduleRecoveryRetry(playerId);
+                    }
                     return;
                 }
                 pendingLocalSessions.put(playerId, session);
@@ -541,39 +609,97 @@ public final class StaffModeManager implements Listener {
                     StaffSessionSnapshot exiting = loaded.beginExit(playerId, clock.instant()).orElseThrow(() ->
                             new IllegalStateException("active staff session disappeared during rank-removal exit"));
                     message(playerId, RANK_REMOVED_MESSAGE);
-                    restoreAndVerify(playerId, exiting, loaded);
+                    restoreAndVerify(playerId, exiting, loaded, "rank-removed");
                     return;
                 }
                 rememberToolInventoryPreference(playerId);
-                onEntity(playerId, current -> finishActiveRecovery(playerId, session, loaded, current));
+                onRecoveryEntity(playerId, recoveryAttempt, current -> finishActiveRecovery(playerId, session, loaded, current));
             } catch (RuntimeException exception) {
-                recoveryGate.retry(playerId);
+                recoveryGate.retry(playerId, recoveryAttempt);
                 plugin.getLogger().log(Level.SEVERE, "Staff session recovery failed", exception);
                 message(playerId, "Your staff session could not be recovered automatically; contact an administrator.");
             }
         })) {
-            recoveryGate.retry(playerId);
+            recoveryGate.retry(playerId, recoveryAttempt);
             message(playerId, "The bounded work queue is full; staff session recovery did not start.");
+        }
+    }
+
+    private void finishInactiveRecovery(UUID playerId, StaffRank rankSnapshot, Object recoveryAttempt) {
+        onEntity(playerId,
+                player -> finishInactiveRecoveryOnEntity(playerId, rankSnapshot, recoveryAttempt, player),
+                () -> finishRetiredInactiveRecovery(playerId, recoveryAttempt),
+                exception -> {
+                    recoveryGate.retry(playerId, recoveryAttempt);
+                    plugin.getLogger().log(Level.SEVERE, "Inactive Staff tool cleanup could not be scheduled", exception);
+                });
+    }
+
+    private void finishInactiveRecoveryOnEntity(UUID playerId, StaffRank rankSnapshot, Object recoveryAttempt,
+                                                Player player) {
+        try {
+            // Ownership, player mutation and fence release are atomic with respect
+            // to clear/retry/new recovery; the callback never runs database work.
+            AtomicBoolean completedExit = new AtomicBoolean();
+            boolean completed = recoveryGate.complete(playerId, recoveryAttempt,
+                    () -> cleanInactiveState(playerId, player, completedExit));
+            if (completed && completedExit.get()) {
+                notifyRuntimeExit(playerId);
+            }
+            if (completed && handoffGaps.contains(playerId) && rankSnapshot != null) {
+                enter(player, rankSnapshot);
+            }
+        } catch (RuntimeException exception) {
+            recoveryGate.retry(playerId, recoveryAttempt);
+            plugin.getLogger().log(Level.SEVERE, "Inactive Staff tool cleanup failed", exception);
+        }
+    }
+
+    // Invoked inside recoveryGate.complete so eligibility and mutation share its monitor.
+    private boolean cleanInactiveState(UUID playerId, Player player, AtomicBoolean completedExit) {
+        UUID closedSession = closedToolCleanups.get(playerId);
+        boolean localState = active.containsKey(playerId) || pendingLocalSessions.containsKey(playerId)
+                || toolSessions.containsKey(playerId);
+        if (localState && (closedSession == null || !ownsClosingSession(playerId, closedSession))) {
+            return false;
+        }
+        removeStaffTools(player);
+        if (closedSession != null) {
+            removeCompletedRuntimeState(playerId);
+            completedExit.set(true);
+        }
+        return true;
+    }
+
+    private void finishRetiredInactiveRecovery(UUID playerId, Object recoveryAttempt) {
+        AtomicBoolean abandonedGap = new AtomicBoolean();
+        boolean completed = recoveryGate.complete(playerId, recoveryAttempt, () -> {
+            abandonedGap.set(handoffGaps.remove(playerId));
+            return true;
+        });
+        if (completed && abandonedGap.get()) {
+            notifyRuntimeExit(playerId);
         }
     }
 
     private void recoverDetachedSession(
             UUID playerId,
             StaffSessionSnapshot session,
-            StaffSessionStore loaded
+            StaffSessionStore loaded,
+            Object attempt
     ) {
         switch (DetachedStaffSessionRecoveryPolicy.decide(session.state())) {
-            case REBIND -> onEntity(
-                    playerId,
-                    current -> resumeDetachedSession(playerId, loaded, current)
+            case REBIND -> onRecoveryEntity(
+                    playerId, attempt,
+                    current -> resumeDetachedSession(playerId, session, loaded, current, attempt)
             );
             case RETIRE_RESTORED_LEASE -> retireRestoredDetachedSession(
                     playerId,
                     session,
-                    loaded
+                    loaded, attempt
             );
             case HOLD_INVALID_TRANSITION -> {
-                recoveryGate.retry(playerId);
+                recoveryGate.retry(playerId, attempt);
                 plugin.getLogger().warning(
                         "Detached Staff Mode session has invalid transitional state"
                                 + " staff=" + playerId
@@ -587,7 +713,7 @@ public final class StaffModeManager implements Listener {
                                 + " contact an administrator."
                 );
             }
-            case CLEAR_CLOSED -> recoveryGate.clear(playerId);
+            case CLEAR_CLOSED -> recoveryGate.complete(playerId, attempt, () -> true);
             default -> throw new IllegalStateException(
                     "Unsupported detached Staff session recovery action for " + session.state()
             );
@@ -597,56 +723,70 @@ public final class StaffModeManager implements Listener {
     private void retireRestoredDetachedSession(
             UUID playerId,
             StaffSessionSnapshot session,
-            StaffSessionStore loaded
+            StaffSessionStore loaded,
+            Object attempt
     ) {
+        if (!recoveryGate.owns(playerId, attempt)) {
+            return;
+        }
         try {
-            StaffSessionSnapshot exiting = session.state() == StaffSessionState.RECOVERY_REQUIRED
-                    ? loaded.beginExit(playerId, clock.instant()).orElseThrow(() ->
-                            new IllegalStateException(
-                                    "detached recovery-required Staff Mode session disappeared during closure"
-                            ))
-                    : session;
-            if (!loaded.completeExit(exiting.sessionId(), exiting.checksum(), clock.instant())) {
-                recoveryGate.retry(playerId);
-                safeMessage(
-                        playerId,
-                        "Your detached Staff Mode session could not be closed safely; contact an administrator."
-                );
+            // DETACHED is published only after the source restored and verified its native state.
+            // The store must compare the exact lease under its row lock; never restore it here.
+            if (!loaded.retireDetached(session, clock.instant())) {
+                recoveryGate.retry(playerId, attempt);
+                safeMessage(playerId, "Your detached Staff Mode session changed; recovery remains pending.");
                 return;
             }
-
-            // A DETACHED marker is written only after the source backend restored and checksum-
-            // verified its native snapshot. Never restore that source snapshot on this backend.
-            completeRuntimeExit(playerId);
-            safeMessage(
-                    playerId,
-                    "Recovered an interrupted detached Staff Mode session without replacing your current inventory."
-            );
+            if (!recoveryGate.withAttempt(playerId, attempt,
+                    () -> closedToolCleanups.put(playerId, session.sessionId()))) {
+                return;
+            }
+            onEntity(playerId, player -> finishDetachedRetirement(playerId, player, attempt),
+                    () -> recoveryGate.retry(playerId, attempt), exception -> {
+                        recoveryGate.retry(playerId, attempt);
+                        plugin.getLogger().log(Level.SEVERE, "Detached Staff cleanup could not be scheduled", exception);
+                    });
         } catch (RuntimeException exception) {
-            recoveryGate.retry(playerId);
-            plugin.getLogger().log(
-                    Level.SEVERE,
-                    "Detached Staff Mode terminal recovery failed"
-                            + " staff=" + playerId
-                            + " session=" + session.sessionId()
-                            + " state=" + session.state()
-                            + " server=" + session.serverId(),
-                    exception
-            );
-            safeMessage(
-                    playerId,
-                    "Your detached Staff Mode session could not be recovered automatically; contact an administrator."
-            );
+            recoveryGate.retry(playerId, attempt);
+            plugin.getLogger().log(Level.SEVERE, "Detached Staff Mode terminal recovery failed", exception);
+            safeMessage(playerId, "Your detached Staff Mode session could not be recovered automatically.");
+        }
+    }
+
+    private void finishDetachedRetirement(UUID playerId, Player player, Object attempt) {
+        try {
+            boolean completed = recoveryGate.complete(playerId, attempt, () -> {
+                if (active.containsKey(playerId) || pendingLocalSessions.containsKey(playerId)) {
+                    return false;
+                }
+                removeStaffTools(player);
+                removeCompletedRuntimeState(playerId);
+                return true;
+            });
+            if (completed) {
+                notifyRuntimeExit(playerId);
+                safeMessage(playerId, "Staff Mode ended; your current backend inventory was preserved.");
+            } else {
+                recoveryGate.retry(playerId, attempt);
+            }
+        } catch (RuntimeException exception) {
+            recoveryGate.retry(playerId, attempt);
+            plugin.getLogger().log(Level.SEVERE, "Detached Staff cleanup failed", exception);
         }
     }
 
     private void resumeDetachedSession(
             UUID playerId,
+            StaffSessionSnapshot expectedDetached,
             StaffSessionStore loaded,
-            Player player
+            Player player,
+            Object attempt
     ) {
-        StaffRank rank = resolveDetachedRank(playerId, player);
+        StaffRank rank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
         if (rank == null) {
+            if (!submit(() -> retireRestoredDetachedSession(playerId, expectedDetached, loaded, attempt))) {
+                recoveryGate.retry(playerId, attempt);
+            }
             return;
         }
         StaffStateCodec.Captured captured = captureDetachedState(playerId, player);
@@ -656,17 +796,6 @@ public final class StaffModeManager implements Listener {
         if (!submit(() -> rebindDetachedSession(playerId, loaded, rank, captured))) {
             recoveryGate.retry(playerId);
         }
-    }
-
-    private StaffRank resolveDetachedRank(UUID playerId, Player player) {
-        StaffRank rank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
-        if (rank == null) {
-            recoveryGate.retry(playerId);
-            player.sendMessage(StaffMessageStyle.style(Component.text(
-                    "Your Staff Mode session is still active, but your staff rank is unavailable."
-            )));
-        }
-        return rank;
     }
 
     private StaffStateCodec.Captured captureDetachedState(UUID playerId, Player player) {
@@ -699,15 +828,21 @@ public final class StaffModeManager implements Listener {
             pendingLocalSessions.put(playerId, rebound);
             onEntity(
                     playerId,
-                    current -> activateDurableSession(
-                            playerId,
-                            rebound,
-                            loaded,
-                            current,
-                            rank,
-                            StaffModeActivationCoordinator.ActivationPath.INITIAL_ENTRY,
-                            "Your network Staff Mode session resumed on this backend."
-                    ),
+                    current -> {
+                        activateDurableSession(
+                                playerId,
+                                rebound,
+                                loaded,
+                                current,
+                                rank,
+                                StaffModeActivationCoordinator.ActivationPath.INITIAL_ENTRY,
+                                "Your network Staff Mode session resumed on this backend."
+                        );
+                        if (active.get(playerId) == rebound) {
+                            logStaffAction(current, "staff-mode-resumed",
+                                    StaffModeLifecycleAudit.detail(rebound.sessionId(), "detached-rebind", "resume"));
+                        }
+                    },
                     () -> detachUnappliedLease(playerId, rebound, loaded, captured.checksum())
             );
         } catch (RuntimeException exception) {
@@ -749,42 +884,45 @@ public final class StaffModeManager implements Listener {
         // A backend restart is not an intentional Staff Mode exit. Recover the backend-local
         // native state, detach the stale lease, then immediately capture this runtime's native
         // state and reapply the still-active network Staff Mode session.
-        onEntity(playerId, player -> {
+        Object attempt = recoveryGate.attempt(playerId);
+        onRecoveryEntity(playerId, attempt, player -> {
             try {
                 if (!restoreSavedState(player, session)) {
-                    recoveryGate.retry(playerId);
+                    recoveryGate.retry(playerId, attempt);
                     return;
                 }
                 String checksum = codec.verifiedRestorationChecksum(
                         player, session.serverId(), session.snapshot(), session.checksum());
                 if (!submit(() -> {
                     try {
-                        if (loaded.detach(
+                        java.util.Optional<StaffSessionSnapshot> detached = loaded.detach(
                                 playerId,
                                 session.sessionId(),
                                 session.revision(),
                                 session.serverId(),
                                 checksum,
                                 clock.instant()
-                        ).isEmpty()) {
-                            recoveryGate.retry(playerId);
+                        );
+                        if (detached.isEmpty()) {
+                            recoveryGate.retry(playerId, attempt);
                             scheduleRecoveryRetry(playerId);
                             return;
                         }
-                        onEntity(playerId, current -> resumeDetachedSession(playerId, loaded, current));
+                        onRecoveryEntity(playerId, attempt, current -> resumeDetachedSession(
+                                playerId, detached.orElseThrow(), loaded, current, attempt));
                     } catch (RuntimeException exception) {
-                        recoveryGate.retry(playerId);
+                        recoveryGate.retry(playerId, attempt);
                         plugin.getLogger().log(Level.SEVERE, "Staff Mode restart rebind failed", exception);
                         scheduleRecoveryRetry(playerId);
                     }
                 })) {
-                    recoveryGate.retry(playerId);
+                    recoveryGate.retry(playerId, attempt);
                 }
             } catch (RuntimeException exception) {
-                recoveryGate.retry(playerId);
+                recoveryGate.retry(playerId, attempt);
                 plugin.getLogger().log(Level.SEVERE, "Staff Mode restart restoration failed", exception);
             }
-        }, () -> recoveryGate.retry(playerId));
+        });
     }
 
     private void finishActiveRecovery(
@@ -803,7 +941,7 @@ public final class StaffModeManager implements Listener {
                 try {
                     StaffSessionSnapshot exiting = loaded.beginExit(playerId, clock.instant()).orElseThrow(() ->
                             new IllegalStateException("active staff session disappeared during recovery exit"));
-                    restoreAndVerify(playerId, exiting, loaded);
+                    restoreAndVerify(playerId, exiting, loaded, "rank-removed");
                 } catch (RuntimeException exception) {
                     recoveryGate.retry(playerId);
                     plugin.getLogger().log(Level.SEVERE, "Staff session recovery exit failed", exception);
@@ -826,6 +964,10 @@ public final class StaffModeManager implements Listener {
                 StaffModeActivationCoordinator.ActivationPath.ACTIVE_RECOVERY,
                 "Your active staff session was resumed."
         );
+        if (active.get(playerId) == session) {
+            logStaffAction(player, "staff-mode-resumed",
+                    StaffModeLifecycleAudit.detail(session.sessionId(), "active-recovery", "resume"));
+        }
     }
 
     private void activateDurableSession(
@@ -1152,6 +1294,10 @@ public final class StaffModeManager implements Listener {
         if (rank == null || !StaffModeAccessPolicy.allowsGameMode(rank, event.getNewGameMode())) {
             event.setCancelled(true);
             if (!transitions.contains(playerId)) {
+                // Internal restoration transitions are not staff-initiated attempts.
+                // Only the requested mode is needed; actor/rank are in the audit envelope.
+                logStaffAction(player, "gamemode-change-denied",
+                        deniedGameModeAuditDetail(event.getNewGameMode()));
                 player.sendMessage(StaffMessageStyle.style(Component.text(
                         "Your staff rank cannot use that game mode while staff mode is active."
                 )));
@@ -1159,41 +1305,75 @@ public final class StaffModeManager implements Listener {
         }
     }
 
+    static String deniedGameModeAuditDetail(GameMode requested) {
+        return "requested=" + requested;
+    }
+
+    // Combat protection retains HIGHEST ownership. A successful damage audit,
+    // however, must wait until other plugins' cancellation handlers have run.
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onDamage(EntityDamageEvent event) {
         if (!(event.getEntity() instanceof Player player) || !protectedMode(player.getUniqueId())) {
             return;
         }
-        StaffRank rank = rankForAction(player);
-        if (isUnrestricted(player) || StaffModeAccessPolicy.allowsCombatTesting(rank)) {
-            audit(player, rank, "damage-received",
-                    event.getCause() + " damage=" + event.getFinalDamage());
+        if (!permitsCombatAction(isUnrestricted(player), rankForAction(player))) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onCompletedDamage(EntityDamageEvent event) {
+        if (!(event.getEntity() instanceof Player player) || !protectedMode(player.getUniqueId())) {
             return;
         }
-        event.setCancelled(true);
+        StaffRank rank = rankForAction(player);
+        if (permitsCombatAction(isUnrestricted(player), rank)) {
+            audit(player, rank, "damage-received",
+                    event.getCause() + " damage=" + event.getFinalDamage());
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onDamageByEntity(EntityDamageByEntityEvent event) {
-        Player actor = null;
-        if (event.getDamager() instanceof Player player) {
-            actor = player;
-        } else if (event.getDamager() instanceof Projectile projectile
-                && projectile.getShooter() instanceof Player player) {
-            actor = player;
+        Player actor = damageActor(event);
+        if (actor == null || !protectedMode(actor.getUniqueId())) {
+            return;
         }
+        if (!permitsCombatAction(isUnrestricted(actor), rankForAction(actor))) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onCompletedDamageByEntity(EntityDamageByEntityEvent event) {
+        Player actor = damageActor(event);
         if (actor == null || !protectedMode(actor.getUniqueId())) {
             return;
         }
         StaffRank rank = rankForAction(actor);
-        if (isUnrestricted(actor) || StaffModeAccessPolicy.allowsCombatTesting(rank)) {
+        if (permitsCombatAction(isUnrestricted(actor), rank)) {
             audit(actor, rank, "damage-dealt",
                     event.getEntityType() + " damage=" + event.getFinalDamage());
-            return;
         }
-        event.setCancelled(true);
     }
 
+    private static Player damageActor(EntityDamageByEntityEvent event) {
+        if (event.getDamager() instanceof Player player) {
+            return player;
+        }
+        if (event.getDamager() instanceof Projectile projectile
+                && projectile.getShooter() instanceof Player player) {
+            return player;
+        }
+        return null;
+    }
+
+    static boolean permitsCombatAction(boolean unrestricted, StaffRank rank) {
+        return unrestricted || StaffModeAccessPolicy.allowsCombatTesting(rank);
+    }
+
+    // Preserve HIGHEST enforcement. Only MONITOR owns successful item movement,
+    // so third-party region/protection plugins cannot cause false success records.
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onDrop(PlayerDropItemEvent event) {
         Player player = event.getPlayer();
@@ -1201,17 +1381,27 @@ public final class StaffModeManager implements Listener {
             return;
         }
         StaffRank rank = rankForAction(player);
-        if (isUnrestricted(player)) {
-            audit(player, rank, "item-drop", describe(event.getItemDrop().getItemStack()));
-            return;
-        }
-        StaffDutyTier tier = StaffDutyTier.of(rank);
-        if (tier == null || tier == StaffDutyTier.HELPER) {
+        if (isStaffTool(event.getItemDrop().getItemStack())) {
             event.setCancelled(true);
+            audit(player, rank, "staff-tool-drop-denied", "protected staff tool");
             return;
         }
-        // Mod/Developer: logged-not-blocked. Admin/Founder: unrestricted but logged.
-        audit(player, rank, "item-drop", describe(event.getItemDrop().getItemStack()));
+        if (!permitsInventoryMove(isUnrestricted(player), rank)) {
+            event.setCancelled(true);
+            audit(player, rank, "item-drop-denied", describe(event.getItemDrop().getItemStack()));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onCompletedDrop(PlayerDropItemEvent event) {
+        Player player = event.getPlayer();
+        if (!protectedMode(player.getUniqueId()) || isStaffTool(event.getItemDrop().getItemStack())) {
+            return;
+        }
+        StaffRank rank = rankForAction(player);
+        if (permitsInventoryMove(isUnrestricted(player), rank)) {
+            audit(player, rank, "item-drop", describe(event.getItemDrop().getItemStack()));
+        }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -1219,18 +1409,46 @@ public final class StaffModeManager implements Listener {
         if (!(event.getEntity() instanceof Player player) || !protectedMode(player.getUniqueId())) {
             return;
         }
-        StaffRank rank = rankForAction(player);
-        if (isUnrestricted(player)) {
-            audit(player, rank, "item-pickup", describe(event.getItem().getItemStack()));
-            return;
-        }
-        StaffDutyTier tier = StaffDutyTier.of(rank);
-        if (tier == null || tier == StaffDutyTier.HELPER) {
+        if (!permitsInventoryMove(isUnrestricted(player), rankForAction(player))) {
+            // Passive denied pickups intentionally have no noisy audit record.
             event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onCompletedPickup(EntityPickupItemEvent event) {
+        if (!(event.getEntity() instanceof Player player) || !protectedMode(player.getUniqueId())) {
             return;
         }
-        // Mod/Developer: logged-not-blocked. Admin/Founder: unrestricted but logged.
-        audit(player, rank, "item-pickup", describe(event.getItem().getItemStack()));
+        StaffRank rank = rankForAction(player);
+        if (permitsInventoryMove(isUnrestricted(player), rank)) {
+            audit(player, rank, "item-pickup", describe(event.getItem().getItemStack()));
+        }
+    }
+
+    static boolean permitsInventoryMove(boolean unrestricted, StaffRank rank) {
+        StaffDutyTier tier = StaffDutyTier.of(rank);
+        return unrestricted || (tier != null && tier != StaffDutyTier.HELPER);
+    }
+
+    // Orbs must remain in the world while the player is invisible or working from
+    // a temporary staff inventory/XP profile.
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onPickupExperience(PlayerPickupExperienceEvent event) {
+        if (blocksPassiveExperience(event.getPlayer().getUniqueId())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void onExperienceChange(PlayerExpChangeEvent event) {
+        if (blocksPassiveExperience(event.getPlayer().getUniqueId())) {
+            event.setAmount(0);
+        }
+    }
+
+    private boolean blocksPassiveExperience(UUID playerId) {
+        return protectedMode(playerId) || Boolean.TRUE.equals(vanishedLookup.apply(playerId));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -1240,19 +1458,69 @@ public final class StaffModeManager implements Listener {
             return;
         }
         StaffRank rank = rankForAction(player);
-        if (isUnrestricted(player)) {
+        if (isStaffTool(event.getMainHandItem()) || isStaffTool(event.getOffHandItem())
+                || !permitsInventoryMove(isUnrestricted(player), rank)) {
+            event.setCancelled(true);
+            audit(player, rank, "inventory-swap-hands-denied",
+                    describe(event.getMainHandItem()) + " <-> " + describe(event.getOffHandItem()));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onCompletedSwapHands(PlayerSwapHandItemsEvent event) {
+        Player player = event.getPlayer();
+        if (!protectedMode(player.getUniqueId())) {
+            return;
+        }
+        StaffRank rank = rankForAction(player);
+        if (permitsInventoryMove(isUnrestricted(player), rank)) {
             audit(player, rank, "inventory-swap-hands",
                     describe(event.getMainHandItem()) + " <-> " + describe(event.getOffHandItem()));
-            return;
         }
-        StaffDutyTier tier = StaffDutyTier.of(rank);
-        if (tier == null || tier == StaffDutyTier.HELPER) {
-            event.setCancelled(true);
-            return;
-        }
-        // Mod/Developer: logged-not-blocked (staff/empty inventory toggle). Admin/Founder: logged.
-        audit(player, rank, "inventory-swap-hands",
-                describe(event.getMainHandItem()) + " <-> " + describe(event.getOffHandItem()));
+    }
+
+    /**
+     * The world listener owns permitted edits to the protected top inventory.
+     * Generic inventory auditing owns ordinary player-inventory interactions.
+     * Neither check changes the inventory permission or cancellation decision.
+     */
+    private boolean dedicatedContainerAuditOwner(Player player, boolean unrestricted, Inventory top) {
+        return active.containsKey(player.getUniqueId())
+                && StaffModeWorldInteractionListener.isProtectedContainerInventory(top)
+                && StaffModeWorldInteractionListener.shouldAuditCompletedContainerEdit(
+                        unrestricted, dutyTier(player));
+    }
+
+    private boolean dedicatedContainerClickAuditOwner(Player player, boolean unrestricted,
+                                                       InventoryClickEvent event) {
+        Inventory top = event.getView().getTopInventory();
+        return dedicatedContainerAuditOwner(player, unrestricted, top)
+                && StaffModeWorldInteractionListener.shouldAuditCompletedContainerClick(
+                        event.getAction(), event.getRawSlot(), top.getSize());
+    }
+
+    private boolean dedicatedContainerDragAuditOwner(Player player, boolean unrestricted,
+                                                      InventoryDragEvent event) {
+        Inventory top = event.getView().getTopInventory();
+        return dedicatedContainerAuditOwner(player, unrestricted, top)
+                && StaffModeWorldInteractionListener.touchesProtectedContainerSlot(
+                        event.getRawSlots(), top.getSize());
+    }
+
+    static boolean shouldAuditGenericInventoryClick(InventoryAction action,
+                                                     boolean dedicatedContainerOwner) {
+        return action != null && action != InventoryAction.NOTHING && !dedicatedContainerOwner;
+    }
+
+    // HELPER/unknown denied container interactions are already owned by the world listener.
+    // MOD (in exceptional Ender Chest views) and ADMIN need a distinct denied edit record
+    // when StaffModeAccessPolicy blocks their Ender Chest mutation at this handler.
+    static boolean shouldAuditDeniedEnderChestEdit(
+            StaffRank rank, boolean enderChestView, boolean meaningfulContainerAttempt) {
+        return enderChestView
+                && meaningfulContainerAttempt
+                && StaffModeAccessPolicy.blocksEnderChestMutation(rank)
+                && !StaffModeWorldInteractionPolicy.blocksContainerEdit(StaffDutyTier.of(rank));
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -1261,23 +1529,50 @@ public final class StaffModeManager implements Listener {
             return;
         }
         StaffRank rank = rankForAction(player);
-        boolean ender = event.getView().getTopInventory().getType() == InventoryType.ENDER_CHEST;
-        if (isUnrestricted(player)) {
-            audit(player, rank, INVENTORY_EDIT_ACTION,
-                    event.getClick() + " container=" + event.getView().getTopInventory().getType()
-                            + " item=" + describe(event.getCurrentItem()));
-            return;
-        }
-        if (rank == null || StaffModeAccessPolicy.blocksInventoryMutation(rank, ender)) {
+        int hotbarButton = event.getHotbarButton();
+        boolean hotbarStaffTool = hotbarButton >= 0 && hotbarButton < 9
+                && isStaffTool(player.getInventory().getItem(hotbarButton));
+        if (StaffModeAccessPolicy.blocksStaffToolTransfer(
+                event.getClick(), isStaffTool(event.getCurrentItem()),
+                isStaffTool(event.getCursor()), hotbarStaffTool,
+                isStaffTool(player.getInventory().getItemInOffHand()))
+                && !permitsToolRearrangement(player, event)) {
             event.setCancelled(true);
             return;
         }
-        StaffDutyTier tier = StaffDutyTier.of(rank);
-        if (tier == StaffDutyTier.MOD || tier == StaffDutyTier.DEVELOPER || tier == StaffDutyTier.ADMIN) {
-            audit(player, rank, INVENTORY_EDIT_ACTION,
-                    event.getClick() + " container=" + event.getView().getTopInventory().getType()
-                            + " item=" + describe(event.getCurrentItem()));
+        boolean ender = event.getView().getTopInventory().getType() == InventoryType.ENDER_CHEST;
+        if (isUnrestricted(player)) {
+            // Permitted edits are audited at MONITOR after other cancellation handlers.
+            return;
         }
+        if (rank == null || StaffModeAccessPolicy.blocksInventoryMutation(rank, ender)) {
+            if (rank != null && permitsToolRearrangement(player, event)) {
+                return;
+            }
+            event.setCancelled(true);
+            int topSize = event.getView().getTopInventory().getSize();
+            StaffDutyTier deniedTier = StaffDutyTier.of(rank);
+            boolean protectedTop = StaffModeWorldInteractionListener.isProtectedContainerInventory(
+                    event.getView().getTopInventory());
+            if (shouldAuditDeniedEnderChestEdit(rank, ender,
+                    StaffModeWorldInteractionListener.shouldAuditDeniedContainerClick(
+                            event.getAction(), event.getRawSlot(), topSize))) {
+                audit(player, rank, "ender-chest-edit-denied",
+                        "click=" + event.getClick() + " action=" + event.getAction()
+                                + " raw-slot=" + event.getRawSlot());
+            } else if (StaffModeWorldInteractionListener.shouldAuditDeniedPlayerInventoryClick(
+                    deniedTier, event.getAction(), event.getRawSlot(), topSize, protectedTop)
+                    || (ender && rank != null && StaffModeAccessPolicy.blocksEnderChestMutation(rank)
+                            && deniedTier != StaffDutyTier.HELPER
+                            && StaffModeWorldInteractionListener.shouldAuditDeniedEnderLowerClick(
+                                    event.getAction(), event.getRawSlot(), topSize))) {
+                audit(player, rank, "inventory-edit-denied",
+                        "click=" + event.getClick() + " action=" + event.getAction()
+                                + " raw-slot=" + event.getRawSlot());
+            }
+            return;
+        }
+        // Allowed clicks are recorded by onCompletedInventoryClick, not here.
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -1286,21 +1581,86 @@ public final class StaffModeManager implements Listener {
             return;
         }
         StaffRank rank = rankForAction(player);
+        if (isStaffTool(event.getOldCursor()) && !permitsToolDrag(player, event)) {
+            event.setCancelled(true);
+            return;
+        }
         boolean ender = event.getView().getTopInventory().getType() == InventoryType.ENDER_CHEST;
         if (isUnrestricted(player)) {
-            audit(player, rank, INVENTORY_EDIT_ACTION,
-                    "drag container=" + event.getView().getTopInventory().getType()
-                            + " cursor=" + describe(event.getOldCursor()));
+            // Permitted edits are audited at MONITOR after other cancellation handlers.
             return;
         }
         if (rank == null
                 || StaffModeAccessPolicy.blocksInventoryMutation(rank, ender)
-                || isStaffTool(event.getOldCursor())) {
+                || (isStaffTool(event.getOldCursor()) && !permitsToolDrag(player, event))) {
+            if (rank != null && permitsToolDrag(player, event)) {
+                return;
+            }
             event.setCancelled(true);
+            int topSize = event.getView().getTopInventory().getSize();
+            StaffDutyTier deniedTier = StaffDutyTier.of(rank);
+            boolean topTouched = StaffModeWorldInteractionListener.touchesProtectedContainerSlot(
+                    event.getRawSlots(), topSize);
+            if (shouldAuditDeniedEnderChestEdit(rank, ender, topTouched)) {
+                audit(player, rank, "ender-chest-edit-denied",
+                        "drag affected-slots=" + event.getRawSlots().size());
+            } else if (StaffModeWorldInteractionListener.shouldAuditDeniedPlayerInventoryDrag(
+                    deniedTier, event.getRawSlots(), topSize,
+                    StaffModeWorldInteractionListener.isProtectedContainerInventory(
+                            event.getView().getTopInventory()))
+                    || (ender && rank != null && StaffModeAccessPolicy.blocksEnderChestMutation(rank)
+                            && deniedTier != StaffDutyTier.HELPER
+                            && !topTouched && !event.getRawSlots().isEmpty())) {
+                audit(player, rank, "inventory-edit-denied",
+                        "drag affected-slots=" + event.getRawSlots().size());
+            }
             return;
         }
+        // Allowed drags are recorded by onCompletedInventoryDrag, not here.
+    }
+
+    static boolean shouldAuditCompletedGenericInventoryEdit(boolean unrestricted,
+                                                            StaffRank rank, boolean enderChestView) {
+        if (unrestricted) {
+            return true;
+        }
+        if (rank == null || StaffModeAccessPolicy.blocksInventoryMutation(rank, enderChestView)) {
+            return false;
+        }
         StaffDutyTier tier = StaffDutyTier.of(rank);
-        if (tier == StaffDutyTier.MOD || tier == StaffDutyTier.DEVELOPER || tier == StaffDutyTier.ADMIN) {
+        return tier == StaffDutyTier.MOD || tier == StaffDutyTier.DEVELOPER || tier == StaffDutyTier.ADMIN;
+    }
+
+    // Generic inventory edits have the same final-state guarantee as completed
+    // protected-container edits. The existing owner filter prevents duplicate
+    // inventory-edit/container-edit records for one successful mutation.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onCompletedInventoryClick(InventoryClickEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player) || !protectedMode(player.getUniqueId())) {
+            return;
+        }
+        StaffRank rank = rankForAction(player);
+        boolean unrestricted = isUnrestricted(player);
+        boolean ender = event.getView().getTopInventory().getType() == InventoryType.ENDER_CHEST;
+        if (shouldAuditCompletedGenericInventoryEdit(unrestricted, rank, ender)
+                && shouldAuditGenericInventoryClick(event.getAction(),
+                        dedicatedContainerClickAuditOwner(player, unrestricted, event))) {
+            audit(player, rank, INVENTORY_EDIT_ACTION,
+                    event.getClick() + " container=" + event.getView().getTopInventory().getType()
+                            + " item=" + describe(event.getCurrentItem()));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onCompletedInventoryDrag(InventoryDragEvent event) {
+        if (!(event.getWhoClicked() instanceof Player player) || !protectedMode(player.getUniqueId())) {
+            return;
+        }
+        StaffRank rank = rankForAction(player);
+        boolean unrestricted = isUnrestricted(player);
+        boolean ender = event.getView().getTopInventory().getType() == InventoryType.ENDER_CHEST;
+        if (shouldAuditCompletedGenericInventoryEdit(unrestricted, rank, ender)
+                && !dedicatedContainerDragAuditOwner(player, unrestricted, event)) {
             audit(player, rank, INVENTORY_EDIT_ACTION,
                     "drag container=" + event.getView().getTopInventory().getType()
                             + " cursor=" + describe(event.getOldCursor()));
@@ -1474,7 +1834,7 @@ public final class StaffModeManager implements Listener {
                 message(playerId, "No active staff session was found.");
                 return;
             }
-            restoreAndVerify(playerId, session, loaded);
+            restoreAndVerify(playerId, session, loaded, StaffModeLifecycleAudit.exitReason(operation));
         })) {
             transitions.remove(playerId);
             message(playerId, "The bounded work queue is full; staff mode exit did not start.");
@@ -1482,10 +1842,20 @@ public final class StaffModeManager implements Listener {
     }
 
     private void restoreAndVerify(UUID playerId, StaffSessionSnapshot session, StaffSessionStore loaded) {
-        onEntity(playerId, player -> {
+        restoreAndVerify(playerId, session, loaded, "recovery");
+    }
+
+    private void restoreAndVerify(UUID playerId, StaffSessionSnapshot session,
+                                  StaffSessionStore loaded, String reason) {
+        Object restorationAttempt = recoveryGate.ensureAttempt(playerId);
+        if (restorationAttempt == null) {
+            return;
+        }
+        onRecoveryEntity(playerId, restorationAttempt, player -> {
             try {
+                ExitAuditContext exitAudit = captureExitAudit(playerId, player);
                 if (!restoreSavedState(player, session)) {
-                    recoveryGate.retry(playerId);
+                    recoveryGate.retry(playerId, restorationAttempt);
                     submit(() -> loaded.recoveryRequired(
                             session.sessionId(), "Original location could not be restored", clock.instant()
                     ));
@@ -1494,14 +1864,15 @@ public final class StaffModeManager implements Listener {
                 }
                 String restoredChecksum = codec.verifiedRestorationChecksum(
                         player, session.serverId(), session.snapshot(), session.checksum());
-                if (!submit(() -> completeRestoration(playerId, session, loaded, restoredChecksum))) {
+                if (!submit(() -> completeRestoration(
+                        playerId, session, loaded, restoredChecksum, exitAudit, reason, restorationAttempt))) {
                     retainRecoveryAfterRuntimeExit(playerId);
                     player.sendMessage(StaffMessageStyle.style(Component.text(
                             "State was restored, but durable verification is still pending; contact an administrator."
                     )));
                 }
             } catch (RuntimeException exception) {
-                recoveryGate.retry(playerId);
+                recoveryGate.retry(playerId, restorationAttempt);
                 submit(() -> loaded.recoveryRequired(
                         session.sessionId(), "Runtime restoration failure", clock.instant()
                 ));
@@ -1535,11 +1906,57 @@ public final class StaffModeManager implements Listener {
         }
     }
 
+    private record ExitAuditContext(UUID playerId, String playerName, StaffRank rank,
+                                    boolean vanished, boolean previouslyActive) {
+    }
+
+    private ExitAuditContext captureExitAudit(UUID playerId, Player player) {
+        String playerName;
+        try {
+            playerName = player.getName();
+        } catch (RuntimeException exception) {
+            playerName = "?";
+        }
+        boolean vanished;
+        try {
+            vanished = Boolean.TRUE.equals(vanishedLookup.apply(playerId));
+        } catch (RuntimeException exception) {
+            vanished = false;
+        }
+        StaffRank rank = ranks.get(playerId);
+        if (rank == null) {
+            rank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
+        }
+        return new ExitAuditContext(playerId, playerName, rank,
+                vanished, active.containsKey(playerId));
+    }
+
+    private void logCommittedExit(ExitAuditContext exitAudit, UUID sessionId, String reason) {
+        net.enthusia.staff.paper.audit.StaffActionLogger logger = actionLogger;
+        if (logger == null) {
+            return;
+        }
+        // The player and Bukkit state were captured on the entity scheduler before restore.
+        // This callback runs on the bounded persistence worker only after completeExit succeeds.
+        try {
+            logger.recordStaffAction(exitAudit.playerId(), exitAudit.playerName(), exitAudit.rank(),
+                    exitAudit.vanished(), false, "staff-mode-exited",
+                    StaffModeLifecycleAudit.detail(sessionId,
+                            exitAudit.previouslyActive() ? "local-session" : "recovered-session",
+                            reason));
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(Level.WARNING, "Confirmed staff-mode exit audit failed", exception);
+        }
+    }
+
     private void completeRestoration(
             UUID playerId,
             StaffSessionSnapshot session,
             StaffSessionStore loaded,
-            String restoredChecksum
+            String restoredChecksum,
+            ExitAuditContext exitAudit,
+            String reason,
+            Object restorationAttempt
     ) {
         boolean closed;
         try {
@@ -1555,8 +1972,51 @@ public final class StaffModeManager implements Listener {
             safeMessage(playerId, "State was restored, but checksum verification requires administrator review.");
             return;
         }
-        completeRuntimeExit(playerId);
-        safeMessage(playerId, "Staff mode exited; your exact saved state was restored and verified.");
+        logCommittedExit(exitAudit, session.sessionId(), reason);
+        if (recoveryGate.withAttempt(playerId, restorationAttempt,
+                () -> closedToolCleanups.put(playerId, session.sessionId()))) {
+            finishVerifiedExit(playerId, session, restorationAttempt);
+        }
+    }
+
+    private void finishVerifiedExit(UUID playerId, StaffSessionSnapshot session, Object restorationAttempt) {
+        onEntity(playerId, player -> finishVerifiedExitOnEntity(playerId, session, player, restorationAttempt),
+                () -> recoveryGate.retry(playerId, restorationAttempt), exception -> {
+                    recoveryGate.retry(playerId, restorationAttempt);
+                    plugin.getLogger().log(Level.SEVERE, "Closed Staff tool cleanup could not be scheduled", exception);
+                });
+    }
+
+    private void finishVerifiedExitOnEntity(UUID playerId, StaffSessionSnapshot session, Player player,
+                                            Object restorationAttempt) {
+        try {
+            boolean completed = recoveryGate.complete(playerId, restorationAttempt, () -> {
+                if (!ownsClosingSession(playerId, session.sessionId())) {
+                    return false;
+                }
+                // Original bytes and checksum were restored and durably verified first.
+                // Only ephemeral tools are retired; the durable snapshot stays unchanged.
+                removeStaffTools(player);
+                removeCompletedRuntimeState(playerId);
+                return true;
+            });
+            if (completed) {
+                notifyRuntimeExit(playerId);
+                safeMessage(playerId, "Staff mode exited; your exact saved state was restored and verified.");
+            }
+        } catch (RuntimeException exception) {
+            recoveryGate.retry(playerId, restorationAttempt);
+            plugin.getLogger().log(Level.SEVERE, "Closed Staff tool cleanup failed", exception);
+        }
+    }
+
+    private boolean ownsClosingSession(UUID playerId, UUID sessionId) {
+        StaffSessionSnapshot applied = active.get(playerId);
+        StaffSessionSnapshot pending = pendingLocalSessions.get(playerId);
+        return transitions.contains(playerId)
+                && (applied != null || pending != null)
+                && (applied == null || applied.sessionId().equals(sessionId))
+                && (pending == null || pending.sessionId().equals(sessionId));
     }
 
     private void retainRecoveryAfterRuntimeExit(UUID playerId) {
@@ -1571,10 +2031,18 @@ public final class StaffModeManager implements Listener {
     }
 
     private void completeRuntimeExit(UUID playerId) {
-        removeRuntimeState(playerId);
+        removeCompletedRuntimeState(playerId);
         recoveryGate.clear(playerId);
+        notifyRuntimeExit(playerId);
+    }
+
+    private void removeCompletedRuntimeState(UUID playerId) {
+        removeRuntimeState(playerId);
         scheduledRecoveryRetries.remove(playerId);
         handoffGaps.remove(playerId);
+    }
+
+    private void notifyRuntimeExit(UUID playerId) {
         try {
             exitListener.accept(playerId);
         } catch (RuntimeException exception) {
@@ -1600,6 +2068,7 @@ public final class StaffModeManager implements Listener {
     }
 
     private void removeRuntimeState(UUID playerId) {
+        closedToolCleanups.remove(playerId);
         active.remove(playerId);
         pendingLocalSessions.remove(playerId);
         ranks.remove(playerId);
@@ -1618,6 +2087,7 @@ public final class StaffModeManager implements Listener {
         String toolSession = UUID.randomUUID().toString();
         toolSessions.put(playerId, toolSession);
         try {
+            clearStaffToolCursor(player);
             player.closeInventory();
             player.getInventory().clear();
             player.getActivePotionEffects().forEach(effect -> player.removePotionEffect(effect.getType()));
@@ -1660,6 +2130,15 @@ public final class StaffModeManager implements Listener {
 
     private boolean protectedMode(UUID playerId) {
         return active.containsKey(playerId) || transitions.contains(playerId) || handoffGaps.contains(playerId);
+    }
+
+    /**
+     * Prevent passive farmland damage during any staff-mode transition or while
+     * vanished, even for unrestricted technical staff. This does not change
+     * ordinary block-edit permissions.
+     */
+    public boolean protectsFarmland(UUID playerId) {
+        return protectedMode(playerId) || Boolean.TRUE.equals(vanishedLookup.apply(playerId));
     }
 
     public boolean isUnrestricted(Player player) {
@@ -1731,6 +2210,7 @@ public final class StaffModeManager implements Listener {
         UUID playerId = player.getUniqueId();
         toolInventoryPreferences.put(playerId, enabled);
         if (authorityActive(playerId)) {
+            clearStaffToolCursor(player);
             player.closeInventory();
             player.getInventory().clear();
             if (enabled) {
@@ -1804,12 +2284,68 @@ public final class StaffModeManager implements Listener {
         return item;
     }
 
+    boolean permitsToolRearrangement(Player player, InventoryClickEvent event) {
+        if (!authorityActive(player.getUniqueId())) {
+            return false;
+        }
+        boolean tagged = isStaffTool(event.getCurrentItem()) || isStaffTool(event.getCursor());
+        int hotbar = event.getHotbarButton();
+        if (hotbar >= 0 && hotbar < 9) {
+            tagged |= isStaffTool(player.getInventory().getItem(hotbar));
+        }
+        if (!tagged || (isStaffTool(event.getCurrentItem())
+                && !currentSessionTool(player, event.getCurrentItem()))
+                || (isStaffTool(event.getCursor())
+                && !currentSessionTool(player, event.getCursor()))
+                || (hotbar >= 0 && hotbar < 9
+                && isStaffTool(player.getInventory().getItem(hotbar))
+                && !currentSessionTool(player, player.getInventory().getItem(hotbar)))) {
+            return false;
+        }
+        return StaffToolMovePolicy.safeClick(event.getView().getTopInventory().getType().name(),
+                event.getView().getTopInventory().getSize(), event.getRawSlot(),
+                event.getClick(), event.getAction(), tagged);
+    }
+
+    boolean permitsToolDrag(Player player, InventoryDragEvent event) {
+        return authorityActive(player.getUniqueId())
+                && currentSessionTool(player, event.getOldCursor())
+                && StaffToolMovePolicy.safeDrag(event.getView().getTopInventory().getType().name(),
+                        event.getView().getTopInventory().getSize(), event.getRawSlots(), true);
+    }
+
+    private boolean currentSessionTool(Player player, ItemStack item) {
+        if (!isStaffTool(item)) {
+            return false;
+        }
+        PersistentDataContainer data = item.getItemMeta().getPersistentDataContainer();
+        String owner = data.get(staffToolOwnerKey, PersistentDataType.STRING);
+        String session = data.get(staffToolSessionKey, PersistentDataType.STRING);
+        String id = data.get(staffToolKey, PersistentDataType.STRING);
+        StaffToolDefinition tool = StaffToolDefinition.fromId(id).orElse(null);
+        StaffRank rank = rankForAction(player);
+        String activeToken = toolSessions.get(player.getUniqueId());
+        return activeToken != null && activeToken.equals(session)
+                && player.getUniqueId().toString().equals(owner)
+                && tool != null && tool.availableFor(rank) && item.getType() == tool.material();
+    }
+
     private boolean isStaffTool(ItemStack item) {
         return item != null && item.hasItemMeta()
                 && item.getItemMeta().getPersistentDataContainer().has(staffToolKey, PersistentDataType.STRING);
     }
 
+    private void clearStaffToolCursor(Player player) {
+        // Inventory close, mode exit and tool-layout refresh must never deposit a
+        // tagged session tool left on the cursor into a restored or foreign inventory.
+        // Ordinary items on the cursor remain untouched.
+        if (isStaffTool(player.getItemOnCursor())) {
+            player.setItemOnCursor(null);
+        }
+    }
+
     private void removeStaffTools(Player player) {
+        clearStaffToolCursor(player);
         ItemStack[] contents = player.getInventory().getContents();
         for (int index = 0; index < contents.length; index++) {
             if (isStaffTool(contents[index])) {
@@ -1845,27 +2381,53 @@ public final class StaffModeManager implements Listener {
         }
     }
 
+    private void onRecoveryEntity(UUID playerId, Object attempt, Consumer<Player> operation) {
+        onEntity(playerId, player -> {
+            if (!recoveryGate.owns(playerId, attempt)) {
+                return;
+            }
+            try {
+                operation.accept(player);
+            } catch (RuntimeException exception) {
+                recoveryGate.retry(playerId, attempt);
+                plugin.getLogger().log(Level.SEVERE, "Staff recovery entity operation failed", exception);
+            }
+        }, () -> recoveryGate.retry(playerId, attempt), exception -> {
+            recoveryGate.retry(playerId, attempt);
+            plugin.getLogger().log(Level.SEVERE, "Staff recovery entity operation could not be scheduled", exception);
+        });
+    }
+
     private void onEntity(UUID playerId, Consumer<Player> operation) {
         onEntity(playerId, operation, () -> {
         });
     }
 
     private void onEntity(UUID playerId, Consumer<Player> operation, Runnable retired) {
-        plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
-            Player player = plugin.getServer().getPlayer(playerId);
-            if (player == null) {
-                retired.run();
-                return;
-            }
-            boolean scheduled = player.getScheduler().execute(
-                    plugin,
-                    () -> operation.accept(player),
-                    retired,
-                    1L
-            );
-            if (!scheduled) {
-                retired.run();
-            }
-        });
+        onEntity(playerId, operation, retired, exception -> { throw exception; });
+    }
+
+    private void onEntity(UUID playerId, Consumer<Player> operation, Runnable retired,
+                          Consumer<RuntimeException> schedulingFailure) {
+        try {
+            plugin.getServer().getGlobalRegionScheduler().execute(plugin, () -> {
+                boolean scheduled = false;
+                try {
+                    Player player = plugin.getServer().getPlayer(playerId);
+                    if (player != null) {
+                        scheduled = player.getScheduler().execute(
+                                plugin, () -> operation.accept(player), retired, 1L);
+                    }
+                } catch (RuntimeException exception) {
+                    schedulingFailure.accept(exception);
+                    return;
+                }
+                if (!scheduled) {
+                    retired.run();
+                }
+            });
+        } catch (RuntimeException exception) {
+            schedulingFailure.accept(exception);
+        }
     }
 }

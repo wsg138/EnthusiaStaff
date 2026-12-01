@@ -75,7 +75,7 @@ commands:
     permission: enthusiastaff.remove
   report:
     description: Submit a private player report with recent context
-    usage: /report <player|uuid> <reason-id> <description>
+    usage: /report <player>
   reports:
     description: Open staff report management
     usage: /reports
@@ -97,6 +97,9 @@ commands:
     usage: /staff [recover|-v|vanish|-nv|visible|inventory|tab <show|hide>]
     aliases: [sm, staffmode]
     permission: enthusiastaff.staffmode
+  staffsession:
+    description: Console-only read-only inspection of one durable Staff session UUID
+    usage: /staffsession inspect <canonical-uuid>
   staffinv:
     description: Toggle the persistent Staff Mode tools inventory on or off
     usage: /staffinv
@@ -104,7 +107,7 @@ commands:
     permission: enthusiastaff.staffmode
   stafftools:
     description: Use the staff-mode operational tool menu and text fallbacks
-    usage: /stafftools | /stafftools help | /stafftools random | /stafftools spectate <player>
+    usage: /stafftools [help | random | launch | spectate <player>]
     permission: enthusiastaff.stafftools.menu
   cheattester:
     description: Configure and run bounded evidence-only cheat tester probes and virtual fake bases
@@ -203,6 +206,9 @@ permissions:
   enthusiastaff.punish.configured:
     default: false
   enthusiastaff.punishment.requests.review:
+    default: false
+  enthusiastaff.punishment.requests.review.discord-offline:
+    description: Separate permission for reviewing punishments through Discord while not in Minecraft Staff Mode
     default: false
   enthusiastaff.punish.ip:
     default: false
