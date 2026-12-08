@@ -61,6 +61,11 @@ final class StaffModeRecoveryFixture {
     boolean flying;
     GameMode gameMode = GameMode.SURVIVAL;
     boolean storageAvailable = true;
+    boolean invulnerable;
+    boolean collidable = true;
+    boolean canPickupItems = true;
+    boolean unrestricted;
+    boolean moderator;
     boolean failRead;
     boolean closeAccepted = true;
     boolean closed;
@@ -85,7 +90,7 @@ final class StaffModeRecoveryFixture {
         }
         throw new AssertionError(method);
     });
-    final Player player = proxy(Player.class, this::playerCall);
+    final Player player = proxy(PlayerWithHandle.class, this::playerCall);
     final GlobalRegionScheduler global = proxy(GlobalRegionScheduler.class, (method, args) -> {
         globalTasks.addLast(asRunnable(args[1]));
         return null;
@@ -156,7 +161,24 @@ final class StaffModeRecoveryFixture {
     Object playerCall(Method method, Object[] args) {
         return switch (method.getName()) {
             case "getUniqueId" -> PLAYER_ID;
-            case "hasPermission" -> false;
+            case "hasPermission" -> (unrestricted && StaffModeManager.UNRESTRICTED_PERMISSION.equals(args[0]))
+                    || (moderator && "enthusiastaff.identity.mod".equals(args[0]));
+            case "getHandle" -> new StoredPlayerFlag(invulnerable);
+            case "isCollidable" -> collidable;
+            case "getCanPickupItems" -> canPickupItems;
+            case "setInvulnerable" -> {
+                assertTrue(entityOwned);
+                invulnerable = (Boolean) args[0];
+                yield null;
+            }
+            case "setCollidable" -> {
+                collidable = (Boolean) args[0];
+                yield null;
+            }
+            case "setCanPickupItems" -> {
+                canPickupItems = (Boolean) args[0];
+                yield null;
+            }
             case "getScheduler" -> entity;
             case "getInventory" -> inventory;
             case "getItemOnCursor" -> cursor;
@@ -195,6 +217,12 @@ final class StaffModeRecoveryFixture {
             default -> throw new AssertionError(method);
         };
     }
+
+    public interface PlayerWithHandle extends Player {
+        StoredPlayerFlag getHandle();
+    }
+
+    public record StoredPlayerFlag(boolean isInvulnerable) {}
 
     void runEntityTasks() {
         while (!globalTasks.isEmpty() || !entityTasks.isEmpty()) {

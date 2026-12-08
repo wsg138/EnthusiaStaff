@@ -4,6 +4,7 @@ import net.enthusia.staff.paper.presentation.StaffMessageStyle;
 import net.enthusia.staff.paper.presentation.FrontierStaffPresentation;
 import java.time.Clock;
 import java.time.Instant;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -436,9 +437,7 @@ public final class StaffModeManager implements Listener {
         }
         StaffStateCodec.Captured captured;
         try {
-            // Never let a leaked staff flag be captured as the player's normal
-            // state; the exit restore would then reapply it forever.
-            repairLeakedStaffFlags(playerId, player);
+            repairLegacyInvulnerability(player);
             captured = codec.capture(player, serverId);
         } catch (RuntimeException exception) {
             failEntry(playerId);
@@ -684,72 +683,13 @@ public final class StaffModeManager implements Listener {
         if (localState && (closedSession == null || !ownsClosingSession(playerId, closedSession))) {
             return false;
         }
+        repairLegacyInvulnerability(player);
         removeStaffTools(player);
-        repairLeakedStaffFlags(playerId, player);
         if (closedSession != null) {
             removeCompletedRuntimeState(playerId);
             completedExit.set(true);
         }
         return true;
-    }
-
-    /**
-     * Reads the stored invulnerability flag for the leak repair. A repair must
-     * never break the session cleanup around it, so when the stored flag cannot
-     * be verified for a player implementation the invulnerability check is
-     * skipped (and logged) instead of aborting the remaining flag repairs.
-     */
-    private boolean storedInvulnerabilityFlagSet(UUID playerId, Player player) {
-        try {
-            return StaffInvulnerabilityFlag.read(player);
-        } catch (IllegalStateException exception) {
-            plugin.getLogger().log(Level.FINE,
-                    "Stored invulnerability flag could not be verified for " + playerId, exception);
-            return false;
-        }
-    }
-
-    /**
-     * Repairs staff-profile flags that leaked into a player's persistent state.
-     *
-     * <p>Staff mode owns the persistent invulnerability flag (Paper stores it in
-     * playerdata). When a session ended without its snapshot restore — a quit,
-     * crash, or failed transfer while on duty — the flag survived the relog, and
-     * the session-less join cleanup previously removed tools only, so nothing ever
-     * cleared it. Worse, the next staff-mode entry captured the leaked flag as the
-     * player's normal state, so every later exit faithfully restored it. Callers
-     * invoke this only where no staff profile is applied (no active session, or
-     * before the entry snapshot is captured). Unrestricted identities are exempt:
-     * their permanent duty context is deliberate.</p>
-     */
-    private void repairLeakedStaffFlags(UUID playerId, Player player) {
-        if (isUnrestricted(player)) {
-            return;
-        }
-        boolean repaired = false;
-        if (storedInvulnerabilityFlagSet(playerId, player)) {
-            player.setInvulnerable(false);
-            repaired = true;
-        }
-        if (!player.isCollidable()) {
-            player.setCollidable(true);
-            repaired = true;
-        }
-        if (!player.getCanPickupItems()) {
-            player.setCanPickupItems(true);
-            repaired = true;
-        }
-        if (player.getAllowFlight()
-                && (player.getGameMode() == GameMode.SURVIVAL
-                        || player.getGameMode() == GameMode.ADVENTURE)) {
-            player.setFlying(false);
-            player.setAllowFlight(false);
-            repaired = true;
-        }
-        if (repaired) {
-            plugin.getLogger().warning("Repaired leaked staff-mode state flags for " + playerId);
-            logStaffAction(player, "staff-state-leak-repaired", "flags reset outside an active session");
-        }
     }
 
     private void finishRetiredInactiveRecovery(UUID playerId, Object recoveryAttempt) {
@@ -840,6 +780,7 @@ public final class StaffModeManager implements Listener {
                 if (active.containsKey(playerId) || pendingLocalSessions.containsKey(playerId)) {
                     return false;
                 }
+                repairLegacyInvulnerability(player);
                 removeStaffTools(player);
                 removeCompletedRuntimeState(playerId);
                 return true;
@@ -881,9 +822,7 @@ public final class StaffModeManager implements Listener {
 
     private StaffStateCodec.Captured captureDetachedState(UUID playerId, Player player) {
         try {
-            // The rebind snapshot becomes the session's return state; it must be
-            // the destination's native state, not a leaked staff profile.
-            repairLeakedStaffFlags(playerId, player);
+            repairLegacyInvulnerability(player);
             return codec.capture(player, serverId);
         } catch (RuntimeException exception) {
             recoveryGate.retry(playerId);
@@ -2081,19 +2020,22 @@ public final class StaffModeManager implements Listener {
     private void finishVerifiedExitOnEntity(UUID playerId, StaffSessionSnapshot session, Player player,
                                             Object restorationAttempt) {
         try {
+            AtomicBoolean repaired = new AtomicBoolean();
             boolean completed = recoveryGate.complete(playerId, restorationAttempt, () -> {
                 if (!ownsClosingSession(playerId, session.sessionId())) {
                     return false;
                 }
-                // Original bytes and checksum were restored and durably verified first.
-                // Only ephemeral tools are retired; the durable snapshot stays unchanged.
+                // Restore and verify the original bytes before repairing a contaminated legacy snapshot.
+                repaired.set(repairLegacyInvulnerability(player));
                 removeStaffTools(player);
                 removeCompletedRuntimeState(playerId);
                 return true;
             });
             if (completed) {
                 notifyRuntimeExit(playerId);
-                safeMessage(playerId, "Staff mode exited; your exact saved state was restored and verified.");
+                safeMessage(playerId, repaired.get()
+                        ? "Staff mode exited; your saved state was restored and leaked protection was cleared."
+                        : "Staff mode exited; your exact saved state was restored and verified.");
             }
         } catch (RuntimeException exception) {
             recoveryGate.retry(playerId, restorationAttempt);
@@ -2171,6 +2113,35 @@ public final class StaffModeManager implements Listener {
         }
     }
 
+    /** Clear protection from old profiles only at an inactive or restored-state boundary. */
+    private boolean repairLegacyInvulnerability(Player player) {
+        try {
+            if (isUnrestricted(player) || !StaffInvulnerabilityFlag.read(player)) {
+                return false;
+            }
+            // Collision and pickup can reset during reconnect even when Paper retains invulnerability.
+            boolean oldProfile = !player.isCollidable() && !player.getCanPickupItems();
+            StaffRank rank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
+            boolean protectedRank = rank != null && !permitsCombatAction(false, rank);
+            if (!oldProfile && !protectedRank && !isStaffTool(player.getItemOnCursor())
+                    && Arrays.stream(player.getInventory().getContents()).noneMatch(this::isStaffTool)) {
+                return false;
+            }
+            player.setInvulnerable(false);
+            if (oldProfile) {
+                player.setCollidable(true);
+                player.setCanPickupItems(true);
+            }
+            plugin.getLogger().warning("Cleared leaked Staff Mode invulnerability for " + player.getUniqueId());
+            logStaffAction(player, "staff-state-leak-repaired", "legacy invulnerability cleared");
+            return true;
+        } catch (RuntimeException exception) {
+            // An unavailable stored flag must never retain the surrounding recovery fence.
+            plugin.getLogger().log(Level.FINE, "Could not repair legacy Staff Mode protection", exception);
+            return false;
+        }
+    }
+
     private void applyStaffState(Player player, StaffRank rank, boolean preserveAllowedGameMode) {
         UUID playerId = player.getUniqueId();
         boolean unrestricted = isUnrestricted(player);
@@ -2201,7 +2172,10 @@ public final class StaffModeManager implements Listener {
             player.setFireTicks(0);
             player.setFallDistance(0);
             boolean unrestrictedInteraction = unrestricted || rank == StaffRank.DEVELOPER;
-            player.setInvulnerable(!unrestrictedInteraction);
+            // onDamage enforces Staff Mode immunity without persisting it into playerdata.
+            if (unrestrictedInteraction) {
+                player.setInvulnerable(false);
+            }
             player.setCollidable(unrestrictedInteraction);
             player.setCanPickupItems(unrestrictedInteraction);
             gameModeTransitionGuardBegin.accept(playerId);
