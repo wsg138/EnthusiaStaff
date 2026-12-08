@@ -72,6 +72,7 @@ public final class VanishManager implements Listener {
     private final VanishAudienceCoordinator<Player> audiences;
     private final PresenceTransitionRevisions presenceRevisions = new PresenceTransitionRevisions();
     private final SpectatorTabPacketAdapter spectatorTabPackets;
+    private final UnlimitedNametagsBridge nametags;
     private final SilentContainerTracker silentContainers;
     private final SilentContainerPacketAdapter silentContainerPackets;
     private volatile PresenceTransitionSink presenceTransitionSink = (subjectId, viewerId, vanished) -> {
@@ -99,6 +100,7 @@ public final class VanishManager implements Listener {
         this.audiences = new VanishAudienceCoordinator<>(this::onEntity, this::refreshPair);
         staffMode.setPresenceListener(audiences::refreshTarget);
         this.spectatorTabPackets = installSpectatorTabPackets();
+        this.nametags = UnlimitedNametagsBridge.connect(plugin, visibility);
         this.silentContainers = new SilentContainerTracker(visibility::isVanished, clock);
         this.silentContainers.seedOnlinePlayers(plugin.getServer().getOnlinePlayers());
         this.silentContainerPackets = installSilentContainerPackets();
@@ -1268,6 +1270,10 @@ public final class VanishManager implements Listener {
                 viewer.showPlayer(plugin, target);
             } else {
                 viewer.hidePlayer(plugin, target);
+                // The entity hide event only fires when the underlying player visibility changes.
+                if (nametags != null) {
+                    nametags.hide(viewer, target);
+                }
             }
             applyTabListing(viewer, target, targetEntry, canSee && viewer.canSee(target));
         } catch (IllegalStateException exception) {

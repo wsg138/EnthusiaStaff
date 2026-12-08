@@ -61,8 +61,8 @@ import org.bukkit.plugin.java.JavaPlugin;
 public final class StaffModeManager implements Listener {
     private static final String INVENTORY_EDIT_ACTION = "inventory-edit";
     public static final String UNRESTRICTED_PERMISSION = "enthusiastaff.identity.unrestricted";
-    private static final String RANK_REMOVED_MESSAGE =
-            "Your explicit staff rank is no longer assigned; restoring your saved state.";
+    private static final String STAFF_MODE_RANK_REQUIRED_MESSAGE =
+            "Your rank no longer allows Staff Mode. Restoring your saved state.";
     private final Plugin plugin;
     private final Clock clock;
     private final Instant runtimeStartedAt;
@@ -338,7 +338,7 @@ public final class StaffModeManager implements Listener {
         CompletableFuture<Boolean> result = new CompletableFuture<>();
         onEntity(playerId, player -> {
             StaffRank rank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
-            if (rank == null) {
+            if (rank == null || !rank.canUseStaffMode()) {
                 abandonHandoffGap(playerId);
                 result.complete(false);
                 return;
@@ -419,6 +419,10 @@ public final class StaffModeManager implements Listener {
     }
     public void enter(Player player, StaffRank rank) {
         java.util.Objects.requireNonNull(rank, "rank");
+        if (!rank.canUseStaffMode()) {
+            player.sendMessage(StaffMessageStyle.error("Your rank cannot use Staff Mode."));
+            return;
+        }
         UUID playerId = player.getUniqueId();
         if (retryHeldRecovery(player)) {
             return;
@@ -540,7 +544,7 @@ public final class StaffModeManager implements Listener {
         isUnrestricted(player);
         if (handoffResumes.consume(playerId).isPresent()) {
             StaffRank rank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
-            if (rank == null) {
+            if (rank == null || !rank.canUseStaffMode()) {
                 abandonHandoffGap(playerId);
                 player.sendMessage(StaffMessageStyle.style(Component.text(
                         "Staff Mode could not resume because your explicit staff rank is unavailable."
@@ -628,7 +632,7 @@ public final class StaffModeManager implements Listener {
                         == StaffModeRankReconciliationPolicy.Action.EXIT_SESSION) {
                     StaffSessionSnapshot exiting = loaded.beginExit(playerId, clock.instant()).orElseThrow(() ->
                             new IllegalStateException("active staff session disappeared during rank-removal exit"));
-                    message(playerId, RANK_REMOVED_MESSAGE);
+                    message(playerId, STAFF_MODE_RANK_REQUIRED_MESSAGE);
                     restoreAndVerify(playerId, exiting, loaded, "rank-removed");
                     return;
                 }
@@ -666,7 +670,7 @@ public final class StaffModeManager implements Listener {
             if (completed && completedExit.get()) {
                 notifyRuntimeExit(playerId);
             }
-            if (completed && handoffGaps.contains(playerId) && rankSnapshot != null) {
+            if (completed && handoffGaps.contains(playerId) && rankSnapshot != null && rankSnapshot.canUseStaffMode()) {
                 enter(player, rankSnapshot);
             }
         } catch (RuntimeException exception) {
@@ -805,7 +809,7 @@ public final class StaffModeManager implements Listener {
             Object attempt
     ) {
         StaffRank rank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
-        if (rank == null) {
+        if (rank == null || !rank.canUseStaffMode()) {
             if (!submit(() -> retireRestoredDetachedSession(playerId, expectedDetached, loaded, attempt))) {
                 recoveryGate.retry(playerId, attempt);
             }
@@ -958,7 +962,7 @@ public final class StaffModeManager implements Listener {
         if (StaffModeRankReconciliationPolicy.decide(null, currentRank)
                 == StaffModeRankReconciliationPolicy.Action.EXIT_SESSION) {
             player.sendMessage(StaffMessageStyle.style(Component.text(
-                    RANK_REMOVED_MESSAGE
+                    STAFF_MODE_RANK_REQUIRED_MESSAGE
             )));
             if (!submit(() -> {
                 try {
@@ -1008,11 +1012,13 @@ public final class StaffModeManager implements Listener {
                 loaded,
                 rank,
                 path,
-                () -> applyStaffState(
-                        player,
-                        rank,
-                        path == StaffModeActivationCoordinator.ActivationPath.ACTIVE_RECOVERY
-                ),
+                () -> {
+                    StaffRank liveRank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
+                    if (liveRank != rank || !rank.canUseStaffMode()) {
+                        throw new IllegalStateException("Staff rank changed before Staff Mode activation");
+                    }
+                    applyStaffState(player, rank, path == StaffModeActivationCoordinator.ActivationPath.ACTIVE_RECOVERY);
+                },
                 () -> {
                     StaffSessionSnapshot exiting = loaded.beginExit(playerId, clock.instant()).orElseThrow(() ->
                             new IllegalStateException("staff session disappeared during activation rollback"));
@@ -1803,7 +1809,7 @@ public final class StaffModeManager implements Listener {
             return;
         }
         if (action == StaffModeRankReconciliationPolicy.Action.EXIT_SESSION) {
-            message(playerId, RANK_REMOVED_MESSAGE);
+            message(playerId, STAFF_MODE_RANK_REQUIRED_MESSAGE);
             beginDurableExit(playerId, "Staff rank removal");
             return;
         }
@@ -1825,7 +1831,7 @@ public final class StaffModeManager implements Listener {
             return;
         }
         if (action == StaffModeRankReconciliationPolicy.Action.EXIT_SESSION) {
-            message(playerId, RANK_REMOVED_MESSAGE);
+            message(playerId, STAFF_MODE_RANK_REQUIRED_MESSAGE);
             beginDurableExit(playerId, "Staff rank removal");
             return;
         }
@@ -2336,7 +2342,7 @@ public final class StaffModeManager implements Listener {
                                 : enabled ? NamedTextColor.GREEN : NamedTextColor.GRAY
                 )
                 .append(Component.text("[Toggle inventory]", frontier
-                                ? FrontierStaffPresentation.GOLD : NamedTextColor.AQUA)
+                                ? FrontierStaffPresentation.GOLD : StaffMessageStyle.THEME_COPPER)
                         .clickEvent(ClickEvent.runCommand("/staff inventory"))
                         .hoverEvent(HoverEvent.showText(Component.text(
                                 enabled ? "Use an empty Staff inventory" : "Restore the Staff tools inventory"

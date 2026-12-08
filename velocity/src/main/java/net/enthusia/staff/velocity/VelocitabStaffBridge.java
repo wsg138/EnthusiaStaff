@@ -19,6 +19,8 @@ import java.util.function.Supplier;
 import net.enthusia.staff.domain.auth.StaffRank;
 import net.enthusia.staff.domain.staff.StaffSessionState;
 import net.enthusia.staff.persistence.MariaDbRuntime;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.TextColor;
 import org.slf4j.Logger;
 
 /** Optional public Velocitab API integration, without bundling another plugin's classes. */
@@ -113,7 +115,7 @@ final class VelocitabStaffBridge implements AutoCloseable {
         }
         try {
             publicOnlinePlaceholderCleanup = MiniPlaceholdersPublicOnlineBridge.register(
-                    this::publicOnlineCount, this::localPublicOnlineCount, logger);
+                    this::publicOnlineCount, this::localPublicOnlineCount, this::founderStaffModeRoster, logger);
         } catch (LinkageError | RuntimeException exception) {
             if (logger.isErrorEnabled()) {
                 logger.error("Staff public-online placeholder integration unavailable ({})",
@@ -157,6 +159,28 @@ final class VelocitabStaffBridge implements AutoCloseable {
         return LocalPublicOnlineCountPolicy.count(fresh(current), backend, currentBackends(), hidden);
     }
 
+    Component founderStaffModeRoster(Player viewer) {
+        VerifiedPresence current = verifiedPresence;
+        if (viewer == null || rank(viewer) != StaffRank.FOUNDER || !fresh(current)) {
+            return Component.empty();
+        }
+        var names = proxy.getAllPlayers().stream()
+                .filter(player -> current.playerIds().contains(player.getUniqueId()))
+                .filter(player -> current.presence().founderCanSeeStaffMode(StaffRank.FOUNDER, player.getUniqueId()))
+                .filter(player -> {
+                    StaffRank targetRank = rank(player);
+                    return targetRank != null && targetRank.canUseStaffMode();
+                })
+                .map(Player::getUsername)
+                .sorted(String.CASE_INSENSITIVE_ORDER)
+                .toList();
+        if (names.isEmpty()) {
+            return Component.empty();
+        }
+        return Component.text("[SM] ", TextColor.color(0xFFCF1F))
+                .append(Component.text(String.join(", ", names), TextColor.color(0xFFF6E0)));
+    }
+
     private Map<UUID, String> currentBackends() {
         Map<UUID, String> backends = new HashMap<>();
         for (Player player : proxy.getAllPlayers()) {
@@ -176,13 +200,19 @@ final class VelocitabStaffBridge implements AutoCloseable {
             return true;
         }
         VerifiedPresence current = verifiedPresence;
-        boolean permitted = fresh(current)
-                ? current.presence().canSee(viewer.get().getUniqueId(), rank(viewer.get()),
-                        target.get().getUniqueId(), rank(target.get()))
+        StaffRank viewerRank = rank(viewer.get());
+        UUID targetId = target.get().getUniqueId();
+        StaffRank targetRank = rank(target.get());
+        boolean verified = fresh(current);
+        boolean permitted = verified
+                ? current.presence().canSee(viewer.get().getUniqueId(), viewerRank, targetId, targetRank)
                 : verifiedOrdinaryPlayer(current, target.get());
-        return permitted
-                && (boolean) integrationType.getMethod("canSee", String.class, String.class)
-                        .invoke(previous, viewerName, targetName);
+        boolean founderStaffMode = verified && current.playerIds().contains(targetId)
+                && targetRank != null && targetRank.canUseStaffMode()
+                && current.presence().founderCanSeeStaffMode(viewerRank, targetId);
+        return permitted && (founderStaffMode
+                || (boolean) integrationType.getMethod("canSee", String.class, String.class)
+                        .invoke(previous, viewerName, targetName));
     }
 
     private boolean isVanished(String name) throws ReflectiveOperationException {
