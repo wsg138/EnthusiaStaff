@@ -438,6 +438,54 @@ class StaffToolDispatcherSpectateFlowTest {
     }
 
     @Test
+    void firstPersonFollowPersistsThePreviousModeUntilTheFollowEndsNormally() {
+        var harness = new StaffToolSpectateFlowHarness();
+        harness.directFollow = true;
+        harness.actor.gameMode = GameMode.SURVIVAL;
+
+        harness.finishSuccessfulFlow();
+
+        assertEquals(GameMode.SPECTATOR, harness.actor.gameMode);
+        assertEquals(1, harness.actor.persistentData.size());
+        assertTrue(harness.actor.persistentData.containsValue(GameMode.SURVIVAL.name()));
+
+        harness.actor.player.setSpectatorTarget(null);
+        harness.actor.runRecurring();
+
+        assertEquals(GameMode.SURVIVAL, harness.actor.gameMode);
+        assertTrue(harness.actor.persistentData.isEmpty());
+    }
+
+    @Test
+    void leftoverPersistedModeIsRestoredOnRejoinWhenNoFollowIsLive() {
+        var harness = new StaffToolSpectateFlowHarness();
+        harness.actor.gameMode = GameMode.SPECTATOR;
+        harness.actor.persistentData.put(
+                new org.bukkit.NamespacedKey("spectate-flow-test", "follow_previous_mode"),
+                GameMode.SURVIVAL.name());
+
+        harness.flow.restorePersistedPreviousMode(harness.actor.player);
+        harness.runOwned(harness.actor);
+
+        assertEquals(GameMode.SURVIVAL, harness.actor.gameMode);
+        assertTrue(harness.actor.persistentData.isEmpty());
+    }
+
+    @Test
+    void rejoinRestoreLeavesALiveFollowAlone() {
+        var harness = new StaffToolSpectateFlowHarness();
+        harness.directFollow = true;
+        harness.actor.gameMode = GameMode.SURVIVAL;
+        harness.finishSuccessfulFlow();
+
+        harness.flow.restorePersistedPreviousMode(harness.actor.player);
+        harness.runOwned(harness.actor);
+
+        assertEquals(GameMode.SPECTATOR, harness.actor.gameMode);
+        assertEquals(1, harness.actor.persistentData.size());
+    }
+
+    @Test
     void duplicateSchedulerCallbackCannotAttachTwice() {
         StaffToolSpectateFlowHarness harness = new StaffToolSpectateFlowHarness();
         harness.reachFinalActorHandoff();
