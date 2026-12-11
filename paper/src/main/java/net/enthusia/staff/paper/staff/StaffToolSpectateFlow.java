@@ -23,7 +23,7 @@ final class StaffToolSpectateFlow {
     private static final double FOLLOW_REFRESH_DISTANCE_SQUARED = 2.25;
     private static final int TARGET_CHECK_INTERVAL_TICKS = 20;
     private final Map<UUID, FollowSession> follows = new ConcurrentHashMap<>();
-    private final Map<UUID, Object> followAttempts = new ConcurrentHashMap<>();
+    private final Map<UUID, FollowAttempt> followAttempts = new ConcurrentHashMap<>();
     private final Map<UUID, Player> ownedSpectators = new ConcurrentHashMap<>();
     private final Plugin plugin;
     private final Predicate<Player> actorAuthorized;
@@ -39,10 +39,18 @@ final class StaffToolSpectateFlow {
         this.vanished = java.util.Objects.requireNonNull(vanished, "vanished");
     }
 
+    void beginFollow(Player actor, UUID targetId) {
+        begin(actor, targetId, true);
+    }
+
     void begin(Player actor, UUID targetId) {
+        begin(actor, targetId, false);
+    }
+
+    private void begin(Player actor, UUID targetId, boolean firstPerson) {
         stop(actor);
         UUID actorId = actor.getUniqueId();
-        Object attempt = new Object();
+        FollowAttempt attempt = new FollowAttempt(actor, firstPerson);
         followAttempts.put(actorId, attempt);
         onEntity(
                 targetId,
@@ -51,7 +59,7 @@ final class StaffToolSpectateFlow {
         );
     }
 
-    private void inspectTarget(UUID actorId, Object attempt, Player target) {
+    private void inspectTarget(UUID actorId, FollowAttempt attempt, Player target) {
         if (!currentAttempt(actorId, attempt)) {
             return;
         }
@@ -69,7 +77,7 @@ final class StaffToolSpectateFlow {
                 () -> followAttempts.remove(actorId, attempt));
     }
 
-    private void followSnapshot(Player actor, Object attempt, TargetSnapshot target) {
+    private void followSnapshot(Player actor, FollowAttempt attempt, TargetSnapshot target) {
         if (!currentAttempt(actor.getUniqueId(), attempt)) {
             return;
         }
@@ -85,7 +93,7 @@ final class StaffToolSpectateFlow {
         );
     }
 
-    private void revalidateBeforeTeleport(UUID actorId, Object attempt, TargetSnapshot snapshot, Player liveTarget) {
+    private void revalidateBeforeTeleport(UUID actorId, FollowAttempt attempt, TargetSnapshot snapshot, Player liveTarget) {
         if (!currentAttempt(actorId, attempt)) {
             return;
         }
@@ -102,7 +110,7 @@ final class StaffToolSpectateFlow {
                 () -> followAttempts.remove(actorId, attempt));
     }
 
-    private void beginTeleport(Player actor, Object attempt, TargetSnapshot target) {
+    private void beginTeleport(Player actor, FollowAttempt attempt, TargetSnapshot target) {
         if (!currentAttempt(actor.getUniqueId(), attempt)) {
             return;
         }
@@ -120,7 +128,7 @@ final class StaffToolSpectateFlow {
         }
     }
 
-    private void finishTeleport(UUID actorId, Object attempt, TargetSnapshot target,
+    private void finishTeleport(UUID actorId, FollowAttempt attempt, TargetSnapshot target,
                                 Boolean success, Throwable failure) {
         if (!currentAttempt(actorId, attempt)) {
             return;
@@ -133,7 +141,7 @@ final class StaffToolSpectateFlow {
                 () -> followAttempts.remove(actorId, attempt));
     }
 
-    private void prepareAttachment(Player actor, Object attempt, TargetSnapshot target) {
+    private void prepareAttachment(Player actor, FollowAttempt attempt, TargetSnapshot target) {
         if (!currentAttempt(actor.getUniqueId(), attempt)) {
             return;
         }
@@ -141,7 +149,7 @@ final class StaffToolSpectateFlow {
             followAttempts.remove(actor.getUniqueId(), attempt);
             return;
         }
-        if (actor.getGameMode() != GameMode.SPECTATOR) {
+        if (!attempt.firstPerson && actor.getGameMode() != GameMode.SPECTATOR) {
             beginContinuousFollow(actor, attempt, target);
             return;
         }
@@ -154,7 +162,7 @@ final class StaffToolSpectateFlow {
     }
 
     /** Non-spectator Staff Mode retains its configured game mode while following. */
-    private void beginContinuousFollow(Player actor, Object attempt, TargetSnapshot target) {
+    private void beginContinuousFollow(Player actor, FollowAttempt attempt, TargetSnapshot target) {
         if (!currentAttempt(actor.getUniqueId(), attempt)) {
             return;
         }
@@ -172,13 +180,13 @@ final class StaffToolSpectateFlow {
             followAttempts.remove(actor.getUniqueId(), attempt);
             actor.sendMessage(StaffMessageStyle.style(Component.text(
                     "Unable to keep following this player; no continuous follow was started.",
-                    NamedTextColor.RED)));
+                    StaffMessageStyle.THEME_CRIMSON)));
         }
     }
 
     boolean stop(Player actor) {
         UUID actorId = actor.getUniqueId();
-        boolean pendingOrAttached = followAttempts.remove(actorId) != null;
+        FollowAttempt attempt = followAttempts.remove(actorId);
         boolean following = follows.remove(actorId) != null;
         Player attachment = ownedSpectators.remove(actorId);
         if (attachment != null) {
@@ -191,15 +199,16 @@ final class StaffToolSpectateFlow {
                 // The logical attempt and follow session have still been invalidated.
             }
         }
-        return pendingOrAttached || following;
+        restorePreviousMode(actor, attempt);
+        return attempt != null || following;
     }
 
-    private boolean currentAttempt(UUID actorId, Object attempt) {
-        // Attempt tokens use Object's identity-based equals implementation.
+    private boolean currentAttempt(UUID actorId, FollowAttempt attempt) {
+        // Each attempt uses identity-based equality to fence stale callbacks.
         return attempt.equals(followAttempts.get(actorId));
     }
 
-    private void endAttempt(UUID actorId, Object attempt, String reason) {
+    private void endAttempt(UUID actorId, FollowAttempt attempt, String reason) {
         if (followAttempts.remove(actorId, attempt)) {
             message(actorId, reason);
         }
@@ -275,16 +284,16 @@ final class StaffToolSpectateFlow {
     }
 
     private static final class FollowSession {
-        private final Object attempt;
+        private final FollowAttempt attempt;
         private final TargetSnapshot target;
         private final AtomicBoolean inFlight = new AtomicBoolean();
-        private FollowSession(Object attempt, TargetSnapshot target) {
+        private FollowSession(FollowAttempt attempt, TargetSnapshot target) {
             this.attempt = attempt;
             this.target = target;
         }
     }
 
-    private void revalidateBeforeAttachment(UUID actorId, Object attempt, TargetSnapshot snapshot, Player liveTarget) {
+    private void revalidateBeforeAttachment(UUID actorId, FollowAttempt attempt, TargetSnapshot snapshot, Player liveTarget) {
         if (!currentAttempt(actorId, attempt)) {
             return;
         }
@@ -300,7 +309,7 @@ final class StaffToolSpectateFlow {
                 () -> followAttempts.remove(actorId, attempt));
     }
 
-    private void attach(Player actor, Object attempt, TargetSnapshot snapshot) {
+    private void attach(Player actor, FollowAttempt attempt, TargetSnapshot snapshot) {
         if (!currentAttempt(actor.getUniqueId(), attempt)) {
             return;
         }
@@ -309,66 +318,85 @@ final class StaffToolSpectateFlow {
             return;
         }
         Player currentTarget = plugin.getServer().getPlayer(snapshot.playerId());
-        if (currentTarget == null || connectionChanged(snapshot, currentTarget)) {
+        String rejection = attachmentRejection(snapshot, currentTarget);
+        if (rejection != null) {
             followAttempts.remove(actor.getUniqueId(), attempt);
-            actor.sendMessage(StaffMessageStyle.style(Component.text(
-                    "Direct spectating was cancelled because the target connection changed.",
-                    NamedTextColor.YELLOW
-            )));
-            return;
-        }
-        if (vanished.test(snapshot.playerId())) {
-            followAttempts.remove(actor.getUniqueId(), attempt);
-            actor.sendMessage(StaffMessageStyle.style(Component.text(
-                    "Direct spectating was cancelled because that target entered vanish.",
-                    NamedTextColor.YELLOW
-            )));
+            actor.sendMessage(StaffMessageStyle.style(Component.text(rejection, StaffMessageStyle.THEME_GOLD)));
             return;
         }
         try {
-            actor.setSpectatorTarget(currentTarget);
+            attachCamera(actor, attempt, currentTarget);
             ownedSpectators.put(actor.getUniqueId(), currentTarget);
             if (!monitorAttachment(actor, attempt, snapshot)) {
                 return;
             }
-            actor.sendMessage(StaffMessageStyle.style(Component.text("Now spectating " + snapshot.name() + '.', NamedTextColor.GREEN)));
+            String hint = attempt.firstPerson ? ". Sneak to stop following." : ".";
+            actor.sendMessage(StaffMessageStyle.style(Component.text(
+                    "Now spectating " + snapshot.name() + hint, NamedTextColor.GREEN)));
         } catch (IllegalArgumentException | IllegalStateException exception) {
-            followAttempts.remove(actor.getUniqueId(), attempt);
-            ownedSpectators.remove(actor.getUniqueId());
+            stop(actor);
             actor.sendMessage(StaffMessageStyle.style(Component.text(
                     "Teleported to " + snapshot.name() + "; direct spectator attachment was unavailable.",
-                    NamedTextColor.YELLOW
+                    StaffMessageStyle.THEME_GOLD
             )));
         }
     }
 
-    private boolean monitorAttachment(Player actor, Object attempt, TargetSnapshot snapshot) {
+    private String attachmentRejection(TargetSnapshot snapshot, Player currentTarget) {
+        if (currentTarget == null || connectionChanged(snapshot, currentTarget)) {
+            return "Direct spectating was cancelled because the target connection changed.";
+        }
+        if (vanished.test(snapshot.playerId())) {
+            return "Direct spectating was cancelled because that target entered vanish.";
+        }
+        return null;
+    }
+
+    private static void attachCamera(Player actor, FollowAttempt attempt, Player target) {
+        if (attempt.firstPerson) {
+            attempt.previousMode = actor.getGameMode();
+            if (attempt.previousMode != GameMode.SPECTATOR) {
+                actor.setGameMode(GameMode.SPECTATOR);
+            }
+            if (actor.getGameMode() != GameMode.SPECTATOR) {
+                throw new IllegalStateException("Spectator transition was denied");
+            }
+        }
+        actor.setSpectatorTarget(target);
+        if (attempt.firstPerson && !sameConnection(target, actor.getSpectatorTarget())) {
+            throw new IllegalStateException("Spectator camera attachment was denied");
+        }
+    }
+
+    private boolean monitorAttachment(Player actor, FollowAttempt attempt, TargetSnapshot snapshot) {
         AtomicInteger ticks = new AtomicInteger();
         AtomicBoolean targetCheckInFlight = new AtomicBoolean();
         try {
-            actor.getScheduler().runAtFixedRate(
+            var monitor = actor.getScheduler().runAtFixedRate(
                     plugin,
                     task -> monitorAttachmentTick(actor, attempt, snapshot, task::cancel,
                             ticks, targetCheckInFlight),
-                    () -> {
-                    },
+                    () -> retireAttachment(actor.getUniqueId(), attempt, snapshot.connection()),
                     1L,
                     1L
             );
-            return true;
+            if (monitor != null) {
+                return true;
+            }
+            throw new IllegalStateException("Spectator monitor was not scheduled");
         } catch (RuntimeException exception) {
-            detach(actor);
-            followAttempts.remove(actor.getUniqueId(), attempt);
-            ownedSpectators.remove(actor.getUniqueId());
+            stop(actor);
+            // A scheduler can invoke its retirement callback before returning null.
+            restorePreviousMode(actor, attempt);
             actor.sendMessage(StaffMessageStyle.style(Component.text(
                     "Direct spectating was cancelled because its safety monitor could not start.",
-                    NamedTextColor.RED
+                    StaffMessageStyle.THEME_CRIMSON
             )));
             return false;
         }
     }
 
-    private void monitorAttachmentTick(Player actor, Object attempt, TargetSnapshot snapshot,
+    private void monitorAttachmentTick(Player actor, FollowAttempt attempt, TargetSnapshot snapshot,
                                        Runnable cancelTask, AtomicInteger ticks,
                                        AtomicBoolean targetCheckInFlight) {
         if (cancelInactiveAttachment(actor, attempt, snapshot, cancelTask)) {
@@ -381,7 +409,7 @@ final class StaffToolSpectateFlow {
         }
     }
 
-    private boolean cancelInactiveAttachment(Player actor, Object attempt, TargetSnapshot snapshot,
+    private boolean cancelInactiveAttachment(Player actor, FollowAttempt attempt, TargetSnapshot snapshot,
                                              Runnable cancelTask) {
         if (!currentAttempt(actor.getUniqueId(), attempt)) {
             cancelTask.run();
@@ -389,8 +417,7 @@ final class StaffToolSpectateFlow {
         }
         if (actor.getGameMode() != GameMode.SPECTATOR
                 || !sameConnection(snapshot.connection(), actor.getSpectatorTarget())) {
-            followAttempts.remove(actor.getUniqueId(), attempt);
-            ownedSpectators.remove(actor.getUniqueId());
+            stop(actor);
             cancelTask.run();
             return true;
         }
@@ -398,7 +425,7 @@ final class StaffToolSpectateFlow {
             stop(actor);
             actor.sendMessage(StaffMessageStyle.style(Component.text(
                     "Follow/Spectate was cancelled because your staff session or permission changed.",
-                    NamedTextColor.RED
+                    StaffMessageStyle.THEME_CRIMSON
             )));
             cancelTask.run();
             return true;
@@ -407,7 +434,7 @@ final class StaffToolSpectateFlow {
             stop(actor);
             actor.sendMessage(StaffMessageStyle.style(Component.text(
                     "Spectating stopped because that target entered vanish.",
-                    NamedTextColor.YELLOW
+                    StaffMessageStyle.THEME_GOLD
             )));
             cancelTask.run();
             return true;
@@ -415,7 +442,7 @@ final class StaffToolSpectateFlow {
         return false;
     }
 
-    private void scheduleTargetSafetyCheck(UUID actorId, Object attempt, TargetSnapshot snapshot,
+    private void scheduleTargetSafetyCheck(UUID actorId, FollowAttempt attempt, TargetSnapshot snapshot,
                                            AtomicBoolean targetCheckInFlight) {
         onEntity(snapshot.playerId(),
                 target -> {
@@ -431,7 +458,7 @@ final class StaffToolSpectateFlow {
                 });
     }
 
-    private void stopProtectedSpectator(Player actor, Object attempt, TargetSnapshot snapshot) {
+    private void stopProtectedSpectator(Player actor, FollowAttempt attempt, TargetSnapshot snapshot) {
         if (!currentAttempt(actor.getUniqueId(), attempt)) {
             return;
         }
@@ -441,6 +468,35 @@ final class StaffToolSpectateFlow {
             actor.sendMessage(StaffMessageStyle.style(Component.text(
                     "Spectating stopped because that target disconnected or became protected.",
                     NamedTextColor.YELLOW)));
+        }
+    }
+
+    private void retireAttachment(UUID actorId, FollowAttempt attempt, Player target) {
+        if (followAttempts.remove(actorId, attempt)) {
+            ownedSpectators.remove(actorId, target);
+        }
+    }
+
+    private static void restorePreviousMode(Player actor, FollowAttempt attempt) {
+        if (attempt != null && sameConnection(attempt.actor, actor)
+                && attempt.previousMode != null && attempt.previousMode != GameMode.SPECTATOR
+                && actor.getGameMode() == GameMode.SPECTATOR) {
+            try {
+                actor.setGameMode(attempt.previousMode);
+            } catch (IllegalArgumentException | IllegalStateException ignored) {
+                // The actor can retire while leaving this backend.
+            }
+        }
+    }
+
+    private static final class FollowAttempt {
+        private final Player actor;
+        private final boolean firstPerson;
+        private GameMode previousMode;
+
+        private FollowAttempt(Player actor, boolean firstPerson) {
+            this.actor = actor;
+            this.firstPerson = firstPerson;
         }
     }
 
@@ -458,7 +514,7 @@ final class StaffToolSpectateFlow {
         }
         actor.sendMessage(StaffMessageStyle.style(Component.text(
                 "Follow/Spectate was cancelled because your staff session or permission changed.",
-                NamedTextColor.RED
+                StaffMessageStyle.THEME_CRIMSON
         )));
         return false;
     }
