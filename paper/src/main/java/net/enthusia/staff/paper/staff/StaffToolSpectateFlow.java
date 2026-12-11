@@ -1,6 +1,7 @@
 package net.enthusia.staff.paper.staff;
 
 import net.enthusia.staff.paper.presentation.StaffMessageStyle;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -12,8 +13,11 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.GameMode;
 import org.bukkit.Location;
+import org.bukkit.NamespacedKey;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Player;
+import org.bukkit.persistence.PersistentDataContainer;
+import org.bukkit.persistence.PersistentDataType;
 import org.bukkit.plugin.Plugin;
 
 /** Scheduler-safe follow/spectate orchestration used by {@link StaffToolDispatcher}. */
@@ -26,6 +30,7 @@ final class StaffToolSpectateFlow {
     private final Map<UUID, FollowAttempt> followAttempts = new ConcurrentHashMap<>();
     private final Map<UUID, Player> ownedSpectators = new ConcurrentHashMap<>();
     private final Plugin plugin;
+    private final NamespacedKey followPreviousModeKey;
     private final Predicate<Player> actorAuthorized;
     private final Predicate<UUID> vanished;
 
@@ -35,6 +40,8 @@ final class StaffToolSpectateFlow {
             Predicate<UUID> vanished
     ) {
         this.plugin = java.util.Objects.requireNonNull(plugin, "plugin");
+        this.followPreviousModeKey = new NamespacedKey(
+                plugin.getName().toLowerCase(Locale.ROOT), "follow_previous_mode");
         this.actorAuthorized = java.util.Objects.requireNonNull(actorAuthorized, "actorAuthorized");
         this.vanished = java.util.Objects.requireNonNull(vanished, "vanished");
     }
@@ -200,6 +207,12 @@ final class StaffToolSpectateFlow {
             }
         }
         restorePreviousMode(actor, attempt);
+        if (attempt != null && attempt.previousMode != null) {
+            // This attempt wrote the record, so its normal end retires it. A record
+            // with no live attempt is a leftover from an abnormal end and must
+            // survive until the join restore can use it.
+            clearPersistedPreviousMode(actor);
+        }
         return attempt != null || following;
     }
 
@@ -352,13 +365,17 @@ final class StaffToolSpectateFlow {
         return null;
     }
 
-    private static void attachCamera(Player actor, FollowAttempt attempt, Player target) {
+    private void attachCamera(Player actor, FollowAttempt attempt, Player target) {
         if (attempt.firstPerson) {
             attempt.previousMode = actor.getGameMode();
             if (attempt.previousMode != GameMode.SPECTATOR) {
+                // Persist before switching: if the server dies mid-follow, the in-memory
+                // attempt is gone, and this record is the only way back on rejoin.
+                persistPreviousMode(actor, attempt.previousMode);
                 actor.setGameMode(GameMode.SPECTATOR);
             }
             if (actor.getGameMode() != GameMode.SPECTATOR) {
+                clearPersistedPreviousMode(actor);
                 throw new IllegalStateException("Spectator transition was denied");
             }
         }
@@ -486,6 +503,59 @@ final class StaffToolSpectateFlow {
             } catch (IllegalArgumentException | IllegalStateException ignored) {
                 // The actor can retire while leaving this backend.
             }
+        }
+    }
+
+    private void persistPreviousMode(Player actor, GameMode previousMode) {
+        actor.getPersistentDataContainer().set(
+                followPreviousModeKey, PersistentDataType.STRING, previousMode.name());
+    }
+
+    private void clearPersistedPreviousMode(Player actor) {
+        actor.getPersistentDataContainer().remove(followPreviousModeKey);
+    }
+
+    /**
+     * Restores a game mode left persisted by a first-person follow that never ended
+     * normally (server crash, plugin kill). Called when a player joins; a no-op when
+     * no leftover record exists or a follow is already live for the player.
+     */
+    void restorePersistedPreviousMode(Player player) {
+        onEntity(player.getUniqueId(), this::restorePersistedPreviousModeNow);
+    }
+
+    private boolean followLive(UUID playerId) {
+        return followAttempts.containsKey(playerId) || follows.containsKey(playerId)
+                || ownedSpectators.containsKey(playerId);
+    }
+
+    private void restorePersistedPreviousModeNow(Player player) {
+        if (followLive(player.getUniqueId())) {
+            // A follow is live for this player; any record belongs to it, not to a crash.
+            return;
+        }
+        PersistentDataContainer data = player.getPersistentDataContainer();
+        String stored = data.get(followPreviousModeKey, PersistentDataType.STRING);
+        if (stored == null) {
+            return;
+        }
+        data.remove(followPreviousModeKey);
+        GameMode previousMode;
+        try {
+            previousMode = GameMode.valueOf(stored);
+        } catch (IllegalArgumentException exception) {
+            return;
+        }
+        if (previousMode == GameMode.SPECTATOR || player.getGameMode() != GameMode.SPECTATOR) {
+            return;
+        }
+        try {
+            player.setGameMode(previousMode);
+            player.sendMessage(StaffMessageStyle.style(Component.text(
+                    "Your game mode was restored because a follow ended unexpectedly.",
+                    NamedTextColor.YELLOW)));
+        } catch (IllegalArgumentException | IllegalStateException ignored) {
+            // The player can retire while the restore runs.
         }
     }
 

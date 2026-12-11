@@ -27,6 +27,7 @@ import org.bukkit.event.block.Action;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
@@ -188,6 +189,11 @@ public final class StaffToolDispatcher implements Listener, CommandExecutor, Tab
             return;
         }
         dispatchCheatRun(player, target, resolution.tool());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onJoin(PlayerJoinEvent event) {
+        spectateFlow.restorePersistedPreviousMode(event.getPlayer());
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
