@@ -32,6 +32,7 @@ final class JdbcLinkedAppealQueries {
             "BAN", "NETWORK_BAN", "NETWORK_IDENTITY_BAN", "MUTE", "PUBLIC_MUTE", "WARNING"
     );
     private static final List<String> APPEAL_STATES = List.of("ACTIVE", "APPLIED", "EXPIRED");
+    private static final String FULLY_OVERTURNED = "FULLY_OVERTURNED";
     private static final String LIST_SQL = """
             SELECT s.sanction_id, s.case_id, s.target_id, s.sanction_type, s.status,
                    s.issued_at, s.expiration_at,
@@ -63,10 +64,7 @@ final class JdbcLinkedAppealQueries {
             DataSource dataSource, DiscordUserId discordUserId, LinkedAppealScope scope,
             Optional<UUID> minecraftUuid, Optional<String> encodedCursor, int limit, Instant now
     ) {
-        if (discordUserId == null || scope == null || minecraftUuid == null || encodedCursor == null
-                || limit < 1 || limit > 100 || now == null) {
-            throw invalid("INVALID_LINKED_APPEAL_QUERY", "The linked punishment query is invalid");
-        }
+        requireValidQuery(discordUserId, scope, minecraftUuid, encodedCursor, limit, now);
         Optional<WebsitePunishmentProjection.Cursor> cursor = WebsitePunishmentProjection.decodeCursor(encodedCursor);
         return JdbcTransactionSupport.execute(dataSource, "Unable to list linked punishments", connection -> {
             if (minecraftUuid.isPresent()) {
@@ -76,35 +74,24 @@ final class JdbcLinkedAppealQueries {
         });
     }
 
+    private static void requireValidQuery(
+            DiscordUserId discordUserId, LinkedAppealScope scope,
+            Optional<UUID> minecraftUuid, Optional<String> encodedCursor, int limit, Instant now
+    ) {
+        if (discordUserId == null || scope == null || minecraftUuid == null || encodedCursor == null
+                || limit < 1 || limit > 100 || now == null) {
+            throw invalid("INVALID_LINKED_APPEAL_QUERY", "The linked punishment query is invalid");
+        }
+    }
+
     private static WebsiteLinkedPunishmentPage readPage(
             Connection connection, DiscordUserId discordUserId, LinkedAppealScope scope,
             Optional<UUID> minecraftUuid, Optional<WebsitePunishmentProjection.Cursor> cursor,
             int limit, Instant now
     ) throws SQLException {
-        String sql = LIST_SQL + (minecraftUuid.isPresent() ? " AND s.target_id = ?" : "")
-                + switch (scope) {
-                    case ACTIVE -> ACTIVE_SQL;
-                    case EXPIRED -> EXPIRED_SQL;
-                    case ALL -> "";
-                }
-                + (cursor.isPresent() ? " AND (s.issued_at < ? OR (s.issued_at = ? AND s.sanction_id < ?))" : "")
-                + " ORDER BY s.issued_at DESC, s.sanction_id DESC LIMIT ?";
+        String sql = pageSql(scope, minecraftUuid, cursor);
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
-            int index = 1;
-            statement.setBigDecimal(index++, new BigDecimal(discordUserId.value()));
-            if (minecraftUuid.isPresent()) {
-                statement.setBytes(index++, UuidBytes.toBytes(minecraftUuid.orElseThrow()));
-            }
-            if (scope != LinkedAppealScope.ALL) {
-                statement.setTimestamp(index++, Timestamp.from(now));
-            }
-            if (cursor.isPresent()) {
-                WebsitePunishmentProjection.Cursor value = cursor.orElseThrow();
-                statement.setTimestamp(index++, Timestamp.from(value.issuedAt()));
-                statement.setTimestamp(index++, Timestamp.from(value.issuedAt()));
-                statement.setBytes(index++, UuidBytes.toBytes(value.sanctionId()));
-            }
-            statement.setInt(index, limit + 1);
+            bindPageParameters(statement, discordUserId, scope, minecraftUuid, cursor, limit, now);
             List<WebsiteLinkedPunishment> items = new ArrayList<>();
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
@@ -119,6 +106,42 @@ final class JdbcLinkedAppealQueries {
             }
             return new WebsiteLinkedPunishmentPage(items, nextCursor);
         }
+    }
+
+    private static String pageSql(
+            LinkedAppealScope scope, Optional<UUID> minecraftUuid,
+            Optional<WebsitePunishmentProjection.Cursor> cursor
+    ) {
+        return LIST_SQL + (minecraftUuid.isPresent() ? " AND s.target_id = ?" : "")
+                + switch (scope) {
+                    case ACTIVE -> ACTIVE_SQL;
+                    case EXPIRED -> EXPIRED_SQL;
+                    case ALL -> "";
+                }
+                + (cursor.isPresent() ? " AND (s.issued_at < ? OR (s.issued_at = ? AND s.sanction_id < ?))" : "")
+                + " ORDER BY s.issued_at DESC, s.sanction_id DESC LIMIT ?";
+    }
+
+    private static void bindPageParameters(
+            PreparedStatement statement, DiscordUserId discordUserId, LinkedAppealScope scope,
+            Optional<UUID> minecraftUuid, Optional<WebsitePunishmentProjection.Cursor> cursor,
+            int limit, Instant now
+    ) throws SQLException {
+        int index = 1;
+        statement.setBigDecimal(index++, new BigDecimal(discordUserId.value()));
+        if (minecraftUuid.isPresent()) {
+            statement.setBytes(index++, UuidBytes.toBytes(minecraftUuid.orElseThrow()));
+        }
+        if (scope != LinkedAppealScope.ALL) {
+            statement.setTimestamp(index++, Timestamp.from(now));
+        }
+        if (cursor.isPresent()) {
+            WebsitePunishmentProjection.Cursor value = cursor.orElseThrow();
+            statement.setTimestamp(index++, Timestamp.from(value.issuedAt()));
+            statement.setTimestamp(index++, Timestamp.from(value.issuedAt()));
+            statement.setBytes(index++, UuidBytes.toBytes(value.sanctionId()));
+        }
+        statement.setInt(index, limit + 1);
     }
 
     private static WebsiteLinkedPunishment readPunishment(ResultSet result, Instant now) throws SQLException {
@@ -214,7 +237,7 @@ final class JdbcLinkedAppealQueries {
 
     static void requireAppealable(OwnedSanction sanction) {
         if (!APPEAL_TYPES.contains(sanction.type()) || !APPEAL_STATES.contains(sanction.status())
-                || "FULLY_OVERTURNED".equals(sanction.caseState())) {
+                || FULLY_OVERTURNED.equals(sanction.caseState())) {
             throw new WebsiteModerationException(WebsiteModerationException.Kind.CONFLICT,
                     "PUNISHMENT_NOT_APPEALABLE", "That punishment is not appealable");
         }
