@@ -524,10 +524,13 @@ final class StaffToolSpectateFlow {
         onEntity(player.getUniqueId(), this::restorePersistedPreviousModeNow);
     }
 
+    private boolean followLive(UUID playerId) {
+        return followAttempts.containsKey(playerId) || follows.containsKey(playerId)
+                || ownedSpectators.containsKey(playerId);
+    }
+
     private void restorePersistedPreviousModeNow(Player player) {
-        UUID playerId = player.getUniqueId();
-        if (followAttempts.containsKey(playerId) || follows.containsKey(playerId)
-                || ownedSpectators.containsKey(playerId)) {
+        if (followLive(player.getUniqueId())) {
             // A follow is live for this player; any record belongs to it, not to a crash.
             return;
         }
