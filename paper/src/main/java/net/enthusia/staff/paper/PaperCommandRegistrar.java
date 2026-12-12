@@ -189,7 +189,7 @@ final class PaperCommandRegistrar {
                         bindings.accountLinks(linkAuthorization, playtime, online, discordSrv))),
                 workers()
         );
-        bindCompleting(StaffUnlinkCommand.NAME, staffUnlink, staffUnlink);
+        bindCompleting("staffunlink", staffUnlink, staffUnlink);
         plugin().getServer().getPluginManager().registerEvents(staffUnlink, plugin());
     }
 

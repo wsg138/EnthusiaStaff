@@ -62,6 +62,7 @@ final class AllFeatureSurfaceContractTest {
             "cheattester",
             "fakebase",
             "staffprobe",
+            "staffunlink",
             "vanish",
             "staffchat",
             "staffapi",
@@ -253,6 +254,7 @@ final class AllFeatureSurfaceContractTest {
         markers.put("inspection/confiscation", List.of("inspect", "confiscation"));
         markers.put("case/recovery", List.of("case", "recovery"));
         markers.put("account linking", List.of("accountlink", "linking"));
+        markers.put("staff account unlink", List.of("staffunlink"));
         markers.put("AI review", List.of("aireview"));
         markers.put("Discord moderation", List.of("discord"));
         markers.put("network identity/alts", List.of("alt", "identity"));
