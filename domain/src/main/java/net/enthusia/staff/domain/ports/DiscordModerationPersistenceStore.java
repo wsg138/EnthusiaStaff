@@ -87,6 +87,18 @@ public interface DiscordModerationPersistenceStore {
             AccountLinkAudit audit
     );
 
+    /** Atomically closes only the supplied link ID and revision and records the staff audit. */
+    VersionedLink unlinkExactWithAudit(
+            DiscordUserId discordUserId,
+            UUID minecraftPlayerId,
+            UUID expectedLinkId,
+            long expectedRevision,
+            Optional<MainMinecraftAccount> replacementMain,
+            String operationKey,
+            Instant unlinkedAt,
+            AccountLinkAudit audit
+    );
+
     default VersionedLink reassign(
             DiscordUserId newDiscordUserId,
             UUID minecraftPlayerId,

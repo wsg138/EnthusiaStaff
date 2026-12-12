@@ -26,6 +26,7 @@ import net.enthusia.staff.paper.account.PaperOnlinePlayerVerifier;
 import net.enthusia.staff.paper.auth.ActiveDutyAuthorizationPolicy;
 import net.enthusia.staff.paper.client.ClientEvidenceCollector;
 import net.enthusia.staff.paper.command.AccountLinkCommand;
+import net.enthusia.staff.paper.command.StaffUnlinkCommand;
 import net.enthusia.staff.paper.command.CaseCommand;
 import net.enthusia.staff.paper.command.CaseRecoveryCommand;
 import net.enthusia.staff.paper.command.ClientCommand;
@@ -180,6 +181,16 @@ final class PaperCommandRegistrar {
         );
         bind("link", command);
         bind("unlink", command);
+        AuthorizationPolicy recoveryAuthorization = activeAuthorization();
+        StaffUnlinkCommand staffUnlink = new StaffUnlinkCommand(
+                plugin(), clock(), authoritativeMode(), writeMode(), recoveryAuthorization, online::isOnline,
+                storage(bindings -> bindings.accountLinkRecovery(
+                        recoveryAuthorization, playtime,
+                        bindings.accountLinks(linkAuthorization, playtime, online, discordSrv))),
+                workers()
+        );
+        bindCompleting("staffunlink", staffUnlink, staffUnlink);
+        plugin().getServer().getPluginManager().registerEvents(staffUnlink, plugin());
     }
 
     private void registerPunishmentCommands() {

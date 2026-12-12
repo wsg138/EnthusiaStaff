@@ -6,6 +6,7 @@ import java.util.Set;
 import java.util.function.BooleanSupplier;
 import net.enthusia.staff.domain.auth.StaffRank;
 import net.enthusia.staff.paper.auth.PaperStaffRankResolver;
+import net.enthusia.staff.paper.command.StaffUnlinkCommand;
 import net.enthusia.staff.paper.presentation.StaffMessageStyle;
 import net.kyori.adventure.text.Component;
 import org.bukkit.entity.Player;
@@ -39,7 +40,7 @@ public final class StaffDutyCommandGate implements Listener {
             "removepunishment", "unban", "unmute", "removewarning", "unwarn",
             "reports", "aireview", "inspect", "invsee", "endersee",
             "alts", "alt", "client", "freeze", "unfreeze",
-            "case", "fakebase", "cheattester", "stafftools", "follow", "staffwho");
+            "case", "fakebase", "cheattester", "stafftools", "follow", "staffwho", StaffUnlinkCommand.NAME);
 
     /** The one command that may be exempted from the duty gate by permission. */
     private static final String PUNISH_COMMAND = "punish";

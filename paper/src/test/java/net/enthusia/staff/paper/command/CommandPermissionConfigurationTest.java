@@ -147,6 +147,18 @@ class CommandPermissionConfigurationTest {
         assertTrue(unlinkDefault.isBoolean() && unlinkDefault.asBoolean());
     }
 
+    @Test
+    void staffUnlinkIsDefaultDeniedAndDoesNotReuseSelfUnlinkAuthority() throws IOException {
+        JsonNode metadata = pluginMetadata();
+        JsonNode commands = metadata.path(COMMANDS_FIELD);
+        assertEquals(StaffUnlinkCommand.MANAGE_PERMISSION,
+                commands.path(StaffUnlinkCommand.NAME).path(PERMISSION_FIELD).asText());
+        JsonNode defaultValue = metadata.path("permissions").path(StaffUnlinkCommand.MANAGE_PERMISSION).path("default");
+        assertTrue(defaultValue.isBoolean());
+        assertFalse(defaultValue.asBoolean());
+        assertFalse(StaffUnlinkCommand.MANAGE_PERMISSION.equals(commands.path("unlink").path(PERMISSION_FIELD).asText()));
+    }
+
     private static JsonNode pluginMetadata() throws IOException {
         try (InputStream input = Thread.currentThread()
                 .getContextClassLoader()
