@@ -40,14 +40,17 @@ final class PermissionPolicyConfigurationTest {
     );
 
     @Test
-    void everyPermissionIsExplicitlyNonDefault() throws IOException {
+    void onlyTheTwoSelfServicePermissionsAreDefaultOn() throws IOException {
         JsonNode permissions = permissions();
         assertFalse(permissions.isEmpty(), "plugin.yml must declare permissions");
-        permissions.properties().forEach(entry -> assertEquals(
-                "false",
-                entry.getValue().path("default").asText(),
-                entry.getKey()
-        ));
+        permissions.properties().forEach(entry -> {
+            String name = entry.getKey();
+            JsonNode value = entry.getValue().path("default");
+            assertTrue(value.isBoolean(), name);
+            boolean selfService = name.equals("enthusiastaff.account.link")
+                    || name.equals("enthusiastaff.account.unlink");
+            assertEquals(selfService, value.booleanValue(), name);
+        });
     }
 
     @Test
