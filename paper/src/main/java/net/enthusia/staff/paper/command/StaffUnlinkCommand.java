@@ -1,6 +1,7 @@
 package net.enthusia.staff.paper.command;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
@@ -35,6 +36,7 @@ public final class StaffUnlinkCommand implements TabExecutor, Listener {
     private static final String COMMAND = "/enthusiastaff:" + NAME;
     private static final String USAGE = "Usage: " + COMMAND + " <Minecraft UUID>";
     private static final String CONFIRM = "CONFIRM";
+    private static final Duration REAUTHORIZATION_TIMEOUT = Duration.ofSeconds(1);
 
     private final JavaPlugin plugin;
     private final Supplier<OperationalMode> authoritativeMode;
@@ -125,8 +127,19 @@ public final class StaffUnlinkCommand implements TabExecutor, Listener {
             finishWith(player, request, "Recovery authority or confirmation changed. No unlink was attempted.");
             return;
         }
+        Actor refreshed = StaffUnlinkActorRefresh.await(
+                (run, retired) -> player.getScheduler().execute(plugin, run, retired, 1L),
+                () -> player.isOnline() && player.hasPermission(MANAGE_PERMISSION)
+                        ? PaperActorResolver.resolve(player).orElse(null) : null,
+                REAUTHORIZATION_TIMEOUT
+        );
+        if (refreshed == null || !refreshed.id().equals(actor.id()) || !allowed(refreshed)
+                || !active() || !online.test(actor.id()) || !confirmations.canExecute(request)) {
+            finishWith(player, request, "Recovery authority or confirmation changed. No unlink was attempted.");
+            return;
+        }
         try {
-            var result = requireRecovery().unlink(actor, request.expected(), "paper-staff-unlink:" + request.reference);
+            var result = requireRecovery().unlink(refreshed, request.expected(), "paper-staff-unlink:" + request.reference);
             if (!result.changed()) {
                 send(player, StaffMessageStyle.info("No new unlink was recorded."));
                 return;
