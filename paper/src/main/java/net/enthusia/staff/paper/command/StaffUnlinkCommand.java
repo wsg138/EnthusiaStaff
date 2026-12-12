@@ -77,22 +77,31 @@ public final class StaffUnlinkCommand implements TabExecutor, Listener {
             player.sendMessage(StaffMessageStyle.warning("Account recovery is unavailable while authoritative writes are paused."));
             return true;
         }
+        dispatch(player, actor, args);
+        return true;
+    }
+
+    private void dispatch(Player player, Actor actor, String[] args) {
         UUID target = args.length == 0 ? null : exactUuid(args[0]);
-        if (target != null && args.length == 1) {
+        if (target == null) {
+            player.sendMessage(StaffMessageStyle.usage(USAGE));
+        } else if (args.length == 1) {
             preview(player, actor, target);
-        } else if (target != null && args.length == 3 && CONFIRM.equals(args[1])) {
-            UUID reference = exactUuid(args[2]);
-            StaffUnlinkConfirmations.Request request =
-                    reference == null ? null : confirmations.take(actor.id(), player, target, reference);
-            if (request == null) {
-                player.sendMessage(StaffMessageStyle.error("That confirmation is unavailable. Start a fresh staff unlink preview."));
-            } else {
-                submit(player, request, () -> complete(player, actor, request));
-            }
+        } else if (args.length == 3 && CONFIRM.equals(args[1])) {
+            confirm(player, actor, target, exactUuid(args[2]));
         } else {
             player.sendMessage(StaffMessageStyle.usage(USAGE));
         }
-        return true;
+    }
+
+    private void confirm(Player player, Actor actor, UUID target, UUID reference) {
+        StaffUnlinkConfirmations.Request request =
+                reference == null ? null : confirmations.take(actor.id(), player, target, reference);
+        if (request == null) {
+            player.sendMessage(StaffMessageStyle.error("That confirmation is unavailable. Start a fresh staff unlink preview."));
+            return;
+        }
+        submit(player, request, () -> complete(player, actor, request));
     }
 
     private void preview(Player player, Actor actor, UUID target) {
@@ -123,7 +132,7 @@ public final class StaffUnlinkCommand implements TabExecutor, Listener {
     }
 
     private void complete(Player player, Actor actor, StaffUnlinkConfirmations.Request request) {
-        if (!allowed(actor) || !active() || !online.test(actor.id()) || !confirmations.canExecute(request)) {
+        if (!eligibleForExecution(actor, request)) {
             finishWith(player, request, "Recovery authority or confirmation changed. No unlink was attempted.");
             return;
         }
@@ -133,8 +142,7 @@ public final class StaffUnlinkCommand implements TabExecutor, Listener {
                         ? PaperActorResolver.resolve(player).orElse(null) : null,
                 REAUTHORIZATION_TIMEOUT
         );
-        if (refreshed == null || !refreshed.id().equals(actor.id()) || !allowed(refreshed)
-                || !active() || !online.test(actor.id()) || !confirmations.canExecute(request)) {
+        if (!sameActor(refreshed, actor) || !eligibleForExecution(refreshed, request)) {
             finishWith(player, request, "Recovery authority or confirmation changed. No unlink was attempted.");
             return;
         }
@@ -169,6 +177,14 @@ public final class StaffUnlinkCommand implements TabExecutor, Listener {
         } catch (RejectedExecutionException unavailable) {
             finishWith(player, request, "The recovery queue is unavailable. No unlink was attempted.");
         }
+    }
+
+    private boolean eligibleForExecution(Actor actor, StaffUnlinkConfirmations.Request request) {
+        return allowed(actor) && active() && online.test(actor.id()) && confirmations.canExecute(request);
+    }
+
+    private static boolean sameActor(Actor refreshed, Actor original) {
+        return refreshed != null && refreshed.id().equals(original.id());
     }
 
     private boolean allowed(Actor actor) {

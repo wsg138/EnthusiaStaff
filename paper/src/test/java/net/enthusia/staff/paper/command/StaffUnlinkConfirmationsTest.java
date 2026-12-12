@@ -75,8 +75,10 @@ class StaffUnlinkConfirmationsTest {
 
     @Test
     void pendingStateHasAFixedCapacityAndPrunesExpiredEntries() {
+        Object session = new Object();
+        UUID target = UUID.randomUUID();
         for (int i = 0; i < 128; i++) {
-            assertNotNull(confirmations.begin(UUID.randomUUID(), new Object(), UUID.randomUUID()));
+            assertNotNull(confirmations.begin(UUID.randomUUID(), session, target));
         }
         assertNull(confirmations.begin(UUID.randomUUID(), new Object(), UUID.randomUUID()));
         clock.now = clock.now.plusSeconds(45);

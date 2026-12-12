@@ -28,10 +28,10 @@ class StaffUnlinkCommandTest {
     void consoleOfflineAndMissingPermissionNeverReachRecovery() {
         List<Object> responses = new ArrayList<>();
         StaffUnlinkCommand command = fixture(new DefaultAuthorizationPolicy(), OperationalMode.ACTIVE);
-        assertTrue(command.onCommand(fake(CommandSender.class, true, ADMIN, responses), null, "staffunlink", PREVIEW));
-        assertTrue(command.onCommand(fake(Player.class, false, ADMIN, responses), null, "staffunlink", PREVIEW));
+        assertTrue(command.onCommand(fake(CommandSender.class, true, ADMIN, responses), null, StaffUnlinkCommand.NAME, PREVIEW));
+        assertTrue(command.onCommand(fake(Player.class, false, ADMIN, responses), null, StaffUnlinkCommand.NAME, PREVIEW));
         Set<String> adminWithoutGrant = Set.of("enthusiastaff.identity.admin");
-        assertTrue(command.onCommand(fake(Player.class, true, adminWithoutGrant, responses), null, "staffunlink", PREVIEW));
+        assertTrue(command.onCommand(fake(Player.class, true, adminWithoutGrant, responses), null, StaffUnlinkCommand.NAME, PREVIEW));
         assertEquals(3, responses.size());
     }
 
@@ -40,12 +40,12 @@ class StaffUnlinkCommandTest {
         List<Object> responses = new ArrayList<>();
         var offDuty = new ActiveDutyAuthorizationPolicy(new DefaultAuthorizationPolicy(), ignored -> false);
         assertTrue(fixture(offDuty, OperationalMode.ACTIVE).onCommand(
-                fake(Player.class, true, ADMIN, responses), null, "staffunlink", PREVIEW));
+                fake(Player.class, true, ADMIN, responses), null, StaffUnlinkCommand.NAME, PREVIEW));
         Set<String> modWithGrant = Set.of(StaffUnlinkCommand.MANAGE_PERMISSION, "enthusiastaff.identity.mod");
         assertTrue(fixture(new DefaultAuthorizationPolicy(), OperationalMode.ACTIVE).onCommand(
-                fake(Player.class, true, modWithGrant, responses), null, "staffunlink", PREVIEW));
+                fake(Player.class, true, modWithGrant, responses), null, StaffUnlinkCommand.NAME, PREVIEW));
         assertTrue(fixture(new DefaultAuthorizationPolicy(), OperationalMode.READ_ONLY_FAILURE).onCommand(
-                fake(Player.class, true, ADMIN, responses), null, "staffunlink", PREVIEW));
+                fake(Player.class, true, ADMIN, responses), null, StaffUnlinkCommand.NAME, PREVIEW));
         assertEquals(3, responses.size());
     }
 
@@ -63,7 +63,7 @@ class StaffUnlinkCommandTest {
 
     private static <T> T fake(Class<T> type, boolean online, Set<String> permissions, List<Object> responses) {
         UUID id = UUID.randomUUID();
-        return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] { type },
+        return type.cast(Proxy.newProxyInstance(Thread.currentThread().getContextClassLoader(), new Class<?>[] { type },
                 (proxy, method, args) -> switch (method.getName()) {
                     case "isOnline" -> online;
                     case "hasPermission" -> permissions.contains(args[0]);
