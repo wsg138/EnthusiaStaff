@@ -2015,6 +2015,14 @@ public final class EnthusiaStaffVelocityPlugin {
     }
 
     private Optional<String> appealCode(ActiveSanction sanction) {
+        // The legacy code display is an explicit opt-in, gated on this login path only: the
+        // shared store also backs the staff website-administration command and the legacy claim
+        // flow. Skipping here also skips the lookup-or-issue side effect on a denied login;
+        // background issuance keeps eligible codes available if the opt-in is enabled later.
+        VelocityConfiguration loaded = configuration;
+        if (loaded == null || !loaded.legacyAppealCodeDisplayEnabled()) {
+            return Optional.empty();
+        }
         WebsiteModerationStore store = websiteModerationStore;
         if (store == null) {
             return Optional.empty();
