@@ -133,6 +133,21 @@ class CommandPermissionConfigurationTest {
     }
 
     @Test
+    void selfLinkAndSelfUnlinkHaveSeparateDefaultOnPermissions() throws IOException {
+        JsonNode metadata = pluginMetadata();
+        JsonNode commands = metadata.path(COMMANDS_FIELD);
+        String permission = "enthusiastaff.account.link";
+        assertEquals(permission, commands.path("link").path(PERMISSION_FIELD).asText());
+        assertEquals("discordlink", commands.path("link").path("aliases").get(0).asText());
+        JsonNode defaultValue = metadata.path("permissions").path(permission).path("default");
+        assertTrue(defaultValue.isBoolean() && defaultValue.asBoolean());
+        String unlinkPermission = "enthusiastaff.account.unlink";
+        assertEquals(unlinkPermission, commands.path("unlink").path(PERMISSION_FIELD).asText());
+        JsonNode unlinkDefault = metadata.path("permissions").path(unlinkPermission).path("default");
+        assertTrue(unlinkDefault.isBoolean() && unlinkDefault.asBoolean());
+    }
+
+    @Test
     void staffUnlinkIsDefaultDeniedAndDoesNotReuseSelfUnlinkAuthority() throws IOException {
         JsonNode metadata = pluginMetadata();
         JsonNode commands = metadata.path(COMMANDS_FIELD);
