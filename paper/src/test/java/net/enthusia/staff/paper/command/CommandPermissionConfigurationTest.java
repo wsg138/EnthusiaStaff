@@ -132,6 +132,18 @@ class CommandPermissionConfigurationTest {
         assertTrue(pluginMetadata().path(COMMANDS_FIELD).path("report").path(PERMISSION_FIELD).isMissingNode());
     }
 
+    @Test
+    void selfLinkIsPublicByDefaultAndUnlinkIsIndependent() throws IOException {
+        JsonNode metadata = pluginMetadata();
+        JsonNode commands = metadata.path(COMMANDS_FIELD);
+        String permission = "enthusiastaff.account.link";
+        assertEquals(permission, commands.path("link").path(PERMISSION_FIELD).asText());
+        assertEquals("discordlink", commands.path("link").path("aliases").get(0).asText());
+        JsonNode defaultValue = metadata.path("permissions").path(permission).path("default");
+        assertTrue(defaultValue.isBoolean() && defaultValue.asBoolean());
+        assertTrue(commands.path("unlink").path(PERMISSION_FIELD).isMissingNode());
+    }
+
     private static JsonNode pluginMetadata() throws IOException {
         try (InputStream input = Thread.currentThread()
                 .getContextClassLoader()
