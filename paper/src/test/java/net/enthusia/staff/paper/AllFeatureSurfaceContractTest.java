@@ -80,8 +80,6 @@ final class AllFeatureSurfaceContractTest {
             "estaff",
             "report",
             "case",
-            "link",
-            "unlink",
             "staffchat",
             "staffapi",
             "staffflags",
@@ -161,8 +159,10 @@ final class AllFeatureSurfaceContractTest {
                     permission);
             assertTrue(definition.has("default"), permission + " has no explicit default");
             JsonNode defaultValue = definition.get("default");
-            assertTrue(defaultValue.isBoolean(), permission + " default must be literal boolean false");
-            assertFalse(defaultValue.booleanValue(), permission + " must default to false");
+            assertTrue(defaultValue.isBoolean(), permission + " default must be a literal boolean");
+            boolean publicSelfService = permission.equals("enthusiastaff.account.link")
+                    || permission.equals("enthusiastaff.account.unlink");
+            assertEquals(publicSelfService, defaultValue.booleanValue(), permission + " unexpected default");
 
             JsonNode children = definition.path("children");
             if (!children.isObject()) {

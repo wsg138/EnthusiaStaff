@@ -163,10 +163,18 @@ commands:
     description: Link this online Minecraft account to Discord with a one-use code
     usage: /link [code]
     aliases: [discordlink]
+    permission: enthusiastaff.account.link
   unlink:
     description: Remove this Minecraft account's current Discord link after confirmation
     usage: /unlink CONFIRM
+    permission: enthusiastaff.account.unlink
 permissions:
+  enthusiastaff.account.link:
+    description: Start or complete a link for your Minecraft account
+    default: true
+  enthusiastaff.account.unlink:
+    description: Remove your own Minecraft account's current Discord link
+    default: true
   enthusiastaff.punish.offduty:
     description: Use /punish without an active Staff Mode session (grant deliberately, e.g. Mod and above)
     default: false
