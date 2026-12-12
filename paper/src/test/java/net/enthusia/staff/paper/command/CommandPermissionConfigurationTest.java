@@ -133,7 +133,7 @@ class CommandPermissionConfigurationTest {
     }
 
     @Test
-    void selfLinkIsPublicByDefaultAndUnlinkIsIndependent() throws IOException {
+    void selfLinkAndSelfUnlinkHaveSeparateDefaultOnPermissions() throws IOException {
         JsonNode metadata = pluginMetadata();
         JsonNode commands = metadata.path(COMMANDS_FIELD);
         String permission = "enthusiastaff.account.link";
@@ -141,7 +141,10 @@ class CommandPermissionConfigurationTest {
         assertEquals("discordlink", commands.path("link").path("aliases").get(0).asText());
         JsonNode defaultValue = metadata.path("permissions").path(permission).path("default");
         assertTrue(defaultValue.isBoolean() && defaultValue.asBoolean());
-        assertTrue(commands.path("unlink").path(PERMISSION_FIELD).isMissingNode());
+        String unlinkPermission = "enthusiastaff.account.unlink";
+        assertEquals(unlinkPermission, commands.path("unlink").path(PERMISSION_FIELD).asText());
+        JsonNode unlinkDefault = metadata.path("permissions").path(unlinkPermission).path("default");
+        assertTrue(unlinkDefault.isBoolean() && unlinkDefault.asBoolean());
     }
 
     private static JsonNode pluginMetadata() throws IOException {
