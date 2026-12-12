@@ -166,7 +166,14 @@ commands:
   unlink:
     description: Remove this Minecraft account's current Discord link after confirmation
     usage: /unlink CONFIRM
+  staffunlink:
+    description: Privately confirm and audit a staff account-link recovery unlink
+    usage: /staffunlink <Minecraft UUID>
+    permission: enthusiastaff.account.manage
 permissions:
+  enthusiastaff.account.manage:
+    description: Request audited force-unlink with active Admin or Founder authority
+    default: false
   enthusiastaff.punish.offduty:
     description: Use /punish without an active Staff Mode session (grant deliberately, e.g. Mod and above)
     default: false
