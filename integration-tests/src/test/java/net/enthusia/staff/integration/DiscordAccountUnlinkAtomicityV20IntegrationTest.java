@@ -2,6 +2,7 @@ package net.enthusia.staff.integration;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -19,10 +20,13 @@ import net.enthusia.staff.domain.application.MainAccountSelectionService;
 import net.enthusia.staff.domain.auth.Actor;
 import net.enthusia.staff.domain.auth.DefaultAuthorizationPolicy;
 import net.enthusia.staff.domain.auth.StaffRank;
+import net.enthusia.staff.domain.moderation.AccountLinkAudit;
+import net.enthusia.staff.domain.moderation.AccountLinkAuditAction;
 import net.enthusia.staff.domain.moderation.DiscordMinecraftLinkSource;
 import net.enthusia.staff.domain.moderation.DiscordUserId;
 import net.enthusia.staff.domain.moderation.MainAccountSelectionSource;
 import net.enthusia.staff.domain.moderation.MainMinecraftAccount;
+import net.enthusia.staff.domain.ports.DiscordModerationPersistenceStore.VersionedLink;
 import net.enthusia.staff.persistence.JdbcAccountLinkAuditStore;
 import net.enthusia.staff.persistence.JdbcAccountLinkingStore;
 import net.enthusia.staff.persistence.JdbcDiscordModerationPersistenceStore;
@@ -70,7 +74,92 @@ class DiscordAccountUnlinkAtomicityV20IntegrationTest {
         }
     }
 
-    private static net.enthusia.staff.domain.ports.DiscordModerationPersistenceStore.VersionedLink seedAtomicLinks(
+    @Test
+    void strictRecoveryRejectsSameOwnerRelinkAndKeepsAuditAtomic() throws Exception {
+        UUID player = UUID.randomUUID();
+        MariaDbIntegrationSupport.insertPlayer(DATABASE, player, "ExactLinkProof", BASE_TIME);
+        DiscordUserId discord = new DiscordUserId("18446744073709550121");
+        Actor admin = new Actor(UUID.randomUUID(), "ExactRecoveryAdmin", StaffRank.ADMIN);
+        Clock clock = Clock.fixed(BASE_TIME.plusSeconds(15), ZoneOffset.UTC);
+        try (HikariDataSource dataSource = MariaDb.open(MariaDbIntegrationSupport.databaseConfig(DATABASE))) {
+            JdbcDiscordModerationPersistenceStore identities = new JdbcDiscordModerationPersistenceStore(dataSource);
+            JdbcAccountLinkAuditStore audits = new JdbcAccountLinkAuditStore(dataSource);
+            VersionedLink original = createInitialLink(identities, discord, player);
+            VersionedLink replacement = relink(identities, discord, player, original);
+            assertNotEquals(original.linkId(), replacement.linkId());
+            assertEquals(original.revision(), replacement.revision());
+            assertAtomicExactRowCheck(identities, audits, admin, discord, player, original, replacement);
+            assertStrictServiceBehavior(identities, audits, admin, discord, player, original, replacement, clock);
+        }
+    }
+
+    private static VersionedLink createInitialLink(
+            JdbcDiscordModerationPersistenceStore identities, DiscordUserId discord, UUID player
+    ) {
+        return identities.link(discord, player, DiscordMinecraftLinkSource.STAFF_RECOVERY,
+                "d04-exact-link-" + player, BASE_TIME.plusSeconds(10));
+    }
+
+    private static VersionedLink relink(
+            JdbcDiscordModerationPersistenceStore identities, DiscordUserId discord, UUID player, VersionedLink old
+    ) {
+        identities.unlink(discord, player, old.revision(), "d04-exact-detach-" + player, BASE_TIME.plusSeconds(11));
+        return identities.link(discord, player, DiscordMinecraftLinkSource.STAFF_RECOVERY,
+                "d04-exact-relink-" + player, BASE_TIME.plusSeconds(12));
+    }
+
+    private static void assertAtomicExactRowCheck(
+            JdbcDiscordModerationPersistenceStore identities,
+            JdbcAccountLinkAuditStore audits,
+            Actor admin,
+            DiscordUserId discord,
+            UUID player,
+            VersionedLink original,
+            VersionedLink replacement
+    ) {
+        String key = "d04-exact-persistence-stale-" + player;
+        Instant now = BASE_TIME.plusSeconds(14);
+        AccountLinkAudit audit = new AccountLinkAudit(key, admin, AccountLinkAuditAction.FORCE_UNLINK,
+                Optional.of(discord), Optional.of(player), "Exact row check", now);
+        assertThrows(ModerationPersistenceException.class, () -> identities.unlinkExactWithAudit(
+                discord, player, original.linkId(), original.revision(), Optional.empty(), key + ":unlink", now, audit));
+        assertTrue(audits.findByOperationKey(key).isEmpty());
+        assertEquals(replacement.linkId(), identities.currentLink(player).orElseThrow().linkId());
+        assertEquals(player, mainPlayer(identities, discord));
+    }
+
+    private static void assertStrictServiceBehavior(
+            JdbcDiscordModerationPersistenceStore identities,
+            JdbcAccountLinkAuditStore audits,
+            Actor admin,
+            DiscordUserId discord,
+            UUID player,
+            VersionedLink original,
+            VersionedLink replacement,
+            Clock clock
+    ) {
+        var authorization = new DefaultAuthorizationPolicy();
+        var mains = new MainAccountSelectionService(clock, identities, ignored -> OptionalLong.empty(), authorization, audits);
+        var recovery = new AccountLinkRecoveryService(clock, authorization, identities, audits, mains);
+        String staleKey = "d04-exact-domain-stale-" + player;
+        assertThrows(IllegalStateException.class, () -> recovery.forceUnlink(
+                admin, discord, player, original.linkId(), original.revision(), staleKey));
+        assertTrue(audits.findByOperationKey(staleKey).isEmpty());
+        String deniedKey = "d04-exact-domain-denied-" + player;
+        Actor helper = new Actor(UUID.randomUUID(), "ExactRecoveryHelper", StaffRank.HELPER);
+        assertThrows(SecurityException.class, () -> recovery.forceUnlink(
+                helper, discord, player, replacement.linkId(), replacement.revision(), deniedKey));
+        assertTrue(audits.findByOperationKey(deniedKey).isEmpty());
+        String freshKey = "d04-exact-domain-fresh-" + player;
+        assertTrue(recovery.forceUnlink(admin, discord, player, replacement.linkId(), replacement.revision(), freshKey));
+        assertFalse(recovery.forceUnlink(admin, discord, player, replacement.linkId(), replacement.revision(), freshKey));
+        assertThrows(ModerationPersistenceException.class, () -> recovery.forceUnlink(
+                admin, discord, player, original.linkId(), original.revision(), freshKey));
+        assertTrue(identities.currentLink(player).isEmpty());
+        assertEquals(admin, audits.findByOperationKey(freshKey).orElseThrow().actor());
+    }
+
+    private static VersionedLink seedAtomicLinks(
             JdbcDiscordModerationPersistenceStore identities,
             DiscordUserId discord,
             UUID first,
