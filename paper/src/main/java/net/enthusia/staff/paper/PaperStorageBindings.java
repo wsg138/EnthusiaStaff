@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 import net.enthusia.staff.common.SecureIdentifiers;
+import net.enthusia.staff.domain.application.AccountLinkRecoveryService;
 import net.enthusia.staff.domain.application.AccountLinkingService;
 import net.enthusia.staff.domain.application.AccountLinkingService.MinecraftOnlineVerifier;
 import net.enthusia.staff.domain.application.ActivePlaytimeProvider;
@@ -39,6 +40,7 @@ import net.enthusia.staff.domain.ports.StaffPreferenceStore;
 import net.enthusia.staff.domain.ports.StaffSessionStore;
 import net.enthusia.staff.domain.ports.VanishStore;
 import net.enthusia.staff.paper.account.PaperAccountLinkRuntime;
+import net.enthusia.staff.paper.account.PaperStaffAccountLinkRecovery;
 import net.enthusia.staff.persistence.MariaDbRuntime;
 
 record PaperStorageBindings(
@@ -157,6 +159,22 @@ record PaperStorageBindings(
             accountLinkRuntime.set(cached);
             return cached;
         }
+    }
+
+    PaperStaffAccountLinkRecovery accountLinkRecovery(
+            AuthorizationPolicy authorization,
+            ActivePlaytimeProvider playtime,
+            PaperAccountLinkRuntime legacy
+    ) {
+        var identities = runtime.discordModerationPersistenceStore();
+        var audits = runtime.accountLinkAuditStore();
+        MainAccountSelectionService mainAccounts = new MainAccountSelectionService(
+                clock, identities, playtime, authorization, audits
+        );
+        AccountLinkRecoveryService recovery = new AccountLinkRecoveryService(
+                clock, authorization, identities, audits, mainAccounts
+        );
+        return new PaperStaffAccountLinkRecovery(recovery, identities, legacy);
     }
 
     ModerationStore moderationStore() { return moderation.moderationStore(); }
