@@ -41,6 +41,7 @@ import net.enthusia.staff.paper.staff.StaffCombatProtectionListener;
 import net.enthusia.staff.paper.staff.StaffDoubleCrouchListener;
 import net.enthusia.staff.paper.staff.StaffModeManager;
 import net.enthusia.staff.paper.staff.StaffModeWorldInteractionListener;
+import net.enthusia.staff.paper.staff.StaffModeArmadilloProtection;
 import net.enthusia.staff.paper.staff.StaffStatePresentation;
 import net.enthusia.staff.paper.staff.StaffToolDispatcher;
 import net.enthusia.staff.paper.staff.StaffToolTransferListener;
@@ -75,7 +76,8 @@ record PaperRuntimeComponents(
         InventoryOperationContext inventoryContext,
         InventoryCoordinator inventory,
         StaffTransferSnapshotCoordinator transferSnapshots,
-        StaffActionLogger staffActionLogger
+        StaffActionLogger staffActionLogger,
+        StaffModeArmadilloProtection armadilloProtection
 ) {
     static PaperRuntimeComponents create(Dependencies dependencies) {
         ReportEvidenceMaintenance evidence = new ReportEvidenceMaintenance(
@@ -124,7 +126,7 @@ record PaperRuntimeComponents(
                 vanish
         );
         StaffStatePresentation statePresentation = new StaffStatePresentation(
-                dependencies.environment().plugin(), staffMode, vanish
+                dependencies.environment().plugin(), staffMode, vanish, dependencies.environment().serverId()
         );
         registerListener(dependencies.environment().plugin(), statePresentation);
         statePresentation.start();
@@ -166,7 +168,8 @@ record PaperRuntimeComponents(
                 inventoryContext,
                 inventory,
                 transferSnapshots,
-                staffActionLogger
+                staffActionLogger,
+                StaffModeArmadilloProtection.install(dependencies.environment().plugin(), staffMode)
         );
     }
 
@@ -457,6 +460,13 @@ record PaperRuntimeComponents(
         );
         fakeBaseCommand.setExecutor(fakeBaseHandler);
         fakeBaseCommand.setTabCompleter(fakeBaseHandler);
+        java.util.Objects.requireNonNull(plugin.getCommand("staffprobe"), "staffprobe command is missing from plugin.yml")
+                .setExecutor((sender, commandSpec, label, args) -> {
+                    if (sender instanceof org.bukkit.entity.Player staff && args.length == 1) {
+                        fakeBases.visitFromAlert(staff, args[0]);
+                    }
+                    return true;
+                });
         return manager;
     }
 
@@ -485,6 +495,8 @@ record PaperRuntimeComponents(
         );
         command.setExecutor(dispatcher);
         command.setTabCompleter(dispatcher);
+        java.util.Objects.requireNonNull(plugin.getCommand("follow"), "follow command is missing from plugin.yml")
+                .setExecutor(dispatcher);
         return dispatcher;
     }
 

@@ -17,4 +17,7 @@ This is a **read-only historical guide**, not a current work-package registry, r
 
 - [DiscordSRV migration-period plan (October 6, 2026; PR #340)](discordsrv-migration-period-2026-10-06/README.md) - exact historical runbook, later safety guidance and current placeholder configuration reconciliation.
 
+- [August 5 completion audit (PR #66)](project-completion-audit-2026-08-05/README.md) - immutable 99-item audit evidence and active ledger link.
+- [Early upgrade manifest](early-upgrade-manifest/README.md) - historical recovery-era rollout plan, not a current release manifest.
+
 Use the [source catalog](../SOURCE-CATALOG.md) for the original 289-path inventory and subsequent content classifications, the [timeline](../TIMELINE.md) for selected milestones, and [cleanup issue #426](https://github.com/wsg138/EnthusiaStaff/issues/426) for current review decisions. Archive navigation does not authorize deleting originals or old Git branches.

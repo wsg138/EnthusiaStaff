@@ -64,6 +64,8 @@ These are verified **examples**, not an exhaustive repository/issue-wide referen
 - JSON parity handoffs under `ai-agents/reports/package-handoffs/` may be machine-readable audit evidence and are **not** considered disposable solely due to format.
 - `docs/AI-*`, dated Discord staging, and Policy v2 notes may contain unmerged implementation intent; status remains `UNKNOWN` or feature-specific until exact PR/source proof is established.
 
+**December 1 archive update:** the original August 5 completion audit and early upgrade manifest were relocated to the [historical audit guide](archive/project-completion-audit-2026-08-05/README.md) and [manifest guide](archive/early-upgrade-manifest/README.md); the baseline path citations below deliberately remain pinned to the original snapshot. The active audit-ledger/prompt and documentation links are updated. The workspace manifest remains in place.
+
 ## Path-level inventory
 
 Classification is conservative. All rows are pinned to the baseline SHA. "Hold" means no deletion/move authority.

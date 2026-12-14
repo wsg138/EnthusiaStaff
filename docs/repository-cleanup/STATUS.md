@@ -5,6 +5,16 @@
 
 **Latest verified source snapshot:** 2026-11-15, `main` at [`ac6c323`](https://github.com/wsg138/EnthusiaStaff/commit/ac6c323ce5eda0ff2ad04705936a256dbd01659a). The PR states and release blockers below were checked against GitHub on that date; they may change after this snapshot. The live EnthusiaStaff 0.1.1 deployment is distinct from the newer, uninstalled source changes and candidate builds.
 
+## December 1 checkpoint
+
+- Main at [d3ec39f8](https://github.com/wsg138/EnthusiaStaff/commit/d3ec39f86d00eb03ae99df1be420f7b6a655d23e): #340 merged with historical runbook and commented optional StaffBot example, all applicable executed checks passed.
+- #846 merged to isolated #826 integration branch at 4b1153cc1525c7134d729f317a5c0485585e0ce9 after hosted CI and CodeRabbit; closed superseded #837/#844 and completed assignment issues #827/#828. #826 remains draft, not deployed.
+- #853 adds actual Velocity gate tests and disposable MariaDB rollback/replay/payload checks. Exact head fb896ac0 passes hosted aggregate, MariaDB and Codacy; independent review requested. No local Gradle pass claimed.
+- #854 corrects two broken CI archive URLs to canonical PrismarineJS/mineflayer at the identical pinned commit f9e7db4447afda7838f08aa13430ec768738c178. Full proof jobs pending; no test pin or matrix removed.
+- #848/#849/#850 all executed hosted checks passed on their exact heads; independent review outstanding.
+- Deleted obsolete fix/production-deploy-discovery-complexity-2026-10-05 (fe48ba79, already reachable in main, no active PR dependency or branch workflow/deployment). Full current remote ancestry sweep identified only three unused ancestor refs, all artifact/production/integration lineage; held pending dependency review.
+- Archived August 5 completion audit and early upgrade manifest with exact source blobs; updated active prompt/ledger and documentation links. No production access, migration or live configuration changes.
+
 ## November 30 checkpoint
 
 - Main snapshot [`78c8746c`](https://github.com/wsg138/EnthusiaStaff/commit/78c8746ceb209a7ec79bf2853dc856c17cb86edb): #851 merged after the exact pinned Leaf runtime downloaded successfully, with SHA-256 verification and full compatibility matrix intact. CI-only; CodeRabbit was skipped, so the one-line change was manually reviewed.

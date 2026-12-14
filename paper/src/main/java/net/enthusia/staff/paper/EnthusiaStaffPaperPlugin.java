@@ -228,6 +228,7 @@ public final class EnthusiaStaffPaperPlugin extends JavaPlugin {
         }
         resources.close("AI review subsystem", aiReview);
         resources.close("mute enforcement", muteEnforcement);
+        resources.close("armadillo protection", runtimeComponents == null ? null : runtimeComponents.armadilloProtection());
         resources.close("inventory coordinator", runtimeComponents == null ? null : runtimeComponents.inventory());
         resources.close("staff action audit logger",
                 runtimeComponents == null ? null : runtimeComponents.staffActionLogger());
@@ -1016,7 +1017,9 @@ public final class EnthusiaStaffPaperPlugin extends JavaPlugin {
                 new PolicyV2ShadowRuntime.RuntimeServices(
                         new net.enthusia.staff.paper.auth.ActiveDutyAuthorizationPolicy(
                                 authorizationPolicy,
-                                runtimeComponents.staffMode()::authorityActive
+                                runtimeComponents.staffMode()::authorityActive,
+                                net.enthusia.staff.paper.auth.ActiveDutyAuthorizationPolicy
+                                        .punishOffDutyPermission(getServer())
                         ),
                         workers,
                         issue -> {
@@ -1060,7 +1063,9 @@ public final class EnthusiaStaffPaperPlugin extends JavaPlugin {
                         mode::get, this::effectiveWriteMode,
                         new net.enthusia.staff.paper.auth.ActiveDutyAuthorizationPolicy(
                                 authorizationPolicy,
-                                runtimeComponents.staffMode()::authorityActiveOrUnrestricted), reasonPolicies,
+                                runtimeComponents.staffMode()::authorityActiveOrUnrestricted,
+                                net.enthusia.staff.paper.auth.ActiveDutyAuthorizationPolicy
+                                        .punishOffDutyPermission(getServer())), reasonPolicies,
                         runtimeComponents.staffMode()::authorityActive
                 ),
                 new PaperIntegrationManager.Stores(
@@ -1152,6 +1157,9 @@ public final class EnthusiaStaffPaperPlugin extends JavaPlugin {
                     }
                     if (net.enthusia.staff.protocol.ChatBridgeMessages.INBOUND.equals(envelope.messageType())) {
                         return integrations.handleInboundChat(channel.proxyId(), envelope);
+                    }
+                    if (net.enthusia.staff.protocol.StaffPresenceNotice.TYPE.equals(envelope.messageType())) {
+                        return integrations.handleStaffPresence(channel.proxyId(), envelope);
                     }
                     return messageHandler.handle(runtime.networkOutboxStore(), backendId, envelope);
                 },

@@ -29,7 +29,7 @@ The current [component registry](../../ai-agents/work-packages/COMPONENT-REGISTR
 
 **Other verified external integration repositories, not inside the five `components/` copies:**
 - [`wsg138/EnthusiaAutoClicker`](https://github.com/wsg138/EnthusiaAutoClicker) exists as a standalone non-fork repository; [Paper `plugin.yml`](../../paper/src/main/resources/plugin.yml) soft-depends on `EnthusiaServerAutoClicker`. Repository name and plugin identifier differ; do not assume exact deployed version or component sync.
-- [`wsg138/LumaGuilds`](https://github.com/wsg138/LumaGuilds) is a GitHub-confirmed fork of [`BadgersMC/LumaGuilds`](https://github.com/BadgersMC/LumaGuilds) (GitHub reports AGPL-3.0). It appears in the historical [upgrade manifest](../../UPGRADE-MANIFEST.md) as an external integration provider, **not** a tracked aggregate component.
+- [`wsg138/LumaGuilds`](https://github.com/wsg138/LumaGuilds) is a GitHub-confirmed fork of [`BadgersMC/LumaGuilds`](https://github.com/BadgersMC/LumaGuilds) (GitHub reports AGPL-3.0). It appears in the historical [upgrade manifest](../history/archive/early-upgrade-manifest/README.md) as an external integration provider, **not** a tracked aggregate component.
 - Dependencies such as LuckPerms, ProtocolLib, Polar, PlaceholderAPI, DiscordSRV, Geyser and Vault are third-party APIs or optional runtime integrations from current build/descriptor evidence, **not proof of owner-managed forks**. No arbitrary GitHub fork URLs are invented here.
 
 ## Fresh exact-head mirror comparison

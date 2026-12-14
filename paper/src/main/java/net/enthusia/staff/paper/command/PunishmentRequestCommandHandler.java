@@ -216,7 +216,7 @@ public final class PunishmentRequestCommandHandler {
         } catch (RuntimeException exception) {
             plugin.getLogger().log(Level.SEVERE, "Punishment request command failed", exception);
             onSender(sender, () -> sender.sendMessage(StaffMessageStyle.style(Component.text(
-                    "Punishment request storage is unavailable; no decision was made.",
+                    PunishmentOutcomeUnknownNotice.requestDecision(),
                     NamedTextColor.RED
             ))));
         }
@@ -240,7 +240,7 @@ public final class PunishmentRequestCommandHandler {
 
     private static Component summary(RequestView view) {
         PunishmentApprovalRequest request = view.request();
-        return Component.text(request.requestId() + " ", NamedTextColor.AQUA)
+        return Component.text(request.requestId() + " ", StaffMessageStyle.THEME_COPPER)
                 .append(Component.text(
                         view.targetName() + " | "
                                 + request.proposal().requester().displayName() + " | "
@@ -346,7 +346,7 @@ public final class PunishmentRequestCommandHandler {
                     NamedTextColor.YELLOW
             )));
         } else if (result instanceof PunishmentRequestResult.Rejected rejected) {
-            sender.sendMessage(StaffMessageStyle.style(Component.text(rejected.code() + ": " + rejected.message(), NamedTextColor.RED)));
+            sender.sendMessage(StaffMessageStyle.style(Component.text(rejected.message(), NamedTextColor.RED)));
         }
     }
 
