@@ -22,6 +22,7 @@ import net.enthusia.staff.domain.ports.AtomicReasonPolicyRepository;
 import net.enthusia.staff.domain.ports.EconomyJournalStore;
 import net.enthusia.staff.domain.ports.InventoryJournalStore;
 import net.enthusia.staff.paper.auth.DiscordStaffAuthorityEndpoint;
+import net.enthusia.staff.paper.auth.PaperStaffRankResolver;
 import net.enthusia.staff.paper.automod.AutomodListener;
 import net.enthusia.staff.paper.automod.StrictVariantMatcher;
 import net.enthusia.staff.paper.economy.CurrencyAssetSource;
@@ -41,11 +42,13 @@ import net.enthusia.staff.paper.integration.ReputationIntegration;
 import net.enthusia.staff.paper.integration.ReputationRestrictionSynchronizer;
 import net.enthusia.staff.paper.integration.RoseChatInboundBridgeIntegration;
 import net.enthusia.staff.paper.integration.RoseChatIntegration;
+import net.enthusia.staff.paper.integration.DiscordSrvPresenceIntegration;
 import net.enthusia.staff.paper.integration.RoseChatOutboundBridgeIntegration;
 import net.enthusia.staff.paper.integration.RoseChatOutboundRenderBridgeIntegration;
 import net.enthusia.staff.paper.inventory.ConfiscationCoordinator;
 import net.enthusia.staff.paper.inventory.InventoryCoordinator;
 import net.enthusia.staff.paper.inventory.InventoryOperationContext;
+import net.enthusia.staff.paper.presentation.StaffMessageStyle;
 import net.enthusia.staff.paper.report.ChatContextBuffer;
 import net.enthusia.staff.paper.visibility.DefaultStaffVisibilityService;
 import net.enthusia.staff.paper.visibility.VanishManager;
@@ -53,6 +56,8 @@ import net.enthusia.staff.protocol.ChatBridgeHealthMessage;
 import net.enthusia.staff.protocol.ChatBridgeMessages;
 import net.enthusia.staff.protocol.PersistentChannelClient;
 import net.enthusia.staff.protocol.ProtocolEnvelope;
+import net.enthusia.staff.protocol.StaffPresenceNotice;
+import net.kyori.adventure.text.Component;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.HandlerList;
 import org.bukkit.event.Listener;
@@ -85,6 +90,8 @@ final class PaperIntegrationManager implements Listener {
     private EconomyCoordinator economy;
     private ConfiscationCoordinator confiscation;
     private RoseChatIntegration roseChat;
+    private final java.util.concurrent.atomic.AtomicReference<DiscordSrvPresenceIntegration> discordSrvPresence =
+            new java.util.concurrent.atomic.AtomicReference<>();
     private RoseChatOutboundBridgeIntegration roseChatOutbound;
     private RoseChatOutboundRenderBridgeIntegration roseChatOutboundRender;
     private RoseChatInboundBridgeIntegration roseChatInbound;
@@ -177,8 +184,47 @@ final class PaperIntegrationManager implements Listener {
                 new net.enthusia.staff.paper.auth.StaffWebPunishmentService.Dependencies(
                         clock(), dependencies.policy().writeMode(), dependencies.stores().punishmentDraftWorkflow(),
                         dependencies.stores().players(), dependencies.policy().reasons(),
-                        dependencies.policy().authorization()))
+                        dependencies.policy().authorization()),
+                new net.enthusia.staff.paper.auth.StaffWebReviewService.Dependencies(
+                        clock(), dependencies.policy().writeMode(), dependencies.stores().punishmentRequests(),
+                        dependencies.stores().staffSessions(),
+                        () -> plugin().getConfig().getBoolean(
+                                "punishment-request-discord-offline.enabled", false),
+                        (actorId, discordUserId) -> currentVerifiedDiscordLink(actorId, discordUserId),
+                        dependencies.policy().locallyAppliedStaffMode()),
+                new net.enthusia.staff.paper.auth.StaffWebReportService.Dependencies(
+                        clock(), dependencies.policy().writeMode(), dependencies.stores().reportStore(),
+                        dependencies.stores().staffSessions()))
                 .ifPresent(endpoint -> discordStaffAuthority = endpoint);
+    }
+
+    private boolean currentVerifiedDiscordLink(java.util.UUID actorId, String discordUserId) {
+        var identities = dependencies.stores().discordModerationStore().get();
+        if (identities == null) {
+            return false;
+        }
+        return identities.currentLink(actorId)
+                .filter(link -> verifiedReviewLink(link, actorId, discordUserId))
+                .isPresent();
+    }
+
+    static boolean verifiedReviewLink(
+            net.enthusia.staff.domain.ports.DiscordModerationPersistenceStore.VersionedLink link,
+            java.util.UUID actorId,
+            String discordUserId
+    ) {
+        return link != null
+                && actorId != null
+                && discordUserId != null
+                && link.link().active()
+                && link.link().minecraftPlayerId().equals(actorId)
+                && link.link().discordUserId().value().equals(discordUserId)
+                // Imported/recovery links are not sufficient proof of Discord ownership
+                // for offline approval of a Minecraft punishment.
+                && switch (link.link().source()) {
+                    case DISCORD_CODE, MINECRAFT_CODE -> true;
+                    default -> false;
+                };
     }
 
     void deliverNetworkPunishment(net.enthusia.staff.domain.network.PunishmentCommitNotification notification) {
@@ -207,6 +253,7 @@ final class PaperIntegrationManager implements Listener {
 
     void initializeRoseChat() {
         registerRoseChatLifecycle();
+        initializeDiscordSrvPresence();
         startChatAuthorityWatchdog();
         refreshRoseChatIntegration();
     }
@@ -214,6 +261,9 @@ final class PaperIntegrationManager implements Listener {
     @EventHandler
     public void onPluginEnable(PluginEnableEvent event) {
         String pluginName = event.getPlugin().getName();
+        if ("DiscordSRV".equals(pluginName)) {
+            initializeDiscordSrvPresence();
+        }
         if (isRoseChat(pluginName)) {
             refreshRoseChatIntegration();
             return;
@@ -227,6 +277,9 @@ final class PaperIntegrationManager implements Listener {
     @EventHandler
     public void onPluginDisable(PluginDisableEvent event) {
         String pluginName = event.getPlugin().getName();
+        if ("DiscordSRV".equals(pluginName)) {
+            closeDiscordSrvPresence();
+        }
         if (InteractiveChatStagingArtifactProvider.INTERACTIVE_CHAT.equals(pluginName)) {
             releaseLegacyDiscordSuppression();
             closeInteractiveChatRenderer();
@@ -313,6 +366,46 @@ final class PaperIntegrationManager implements Listener {
         return true;
     }
 
+    boolean handleStaffPresence(String expectedProxyId, ProtocolEnvelope envelope) {
+        if (!expectedProxyId.equals(envelope.serverId()) || envelope.payloadJson().length() > 512) {
+            return false;
+        }
+        final StaffPresenceNotice notice;
+        try {
+            notice = dependencies.environment().json().readValue(envelope.payloadJson(), StaffPresenceNotice.class);
+        } catch (com.fasterxml.jackson.core.JsonProcessingException failure) {
+            return false;
+        }
+        if (notice == null || !noticeAppliesToBackend(notice, dependencies.environment().serverId())) {
+            return false;
+        }
+        JavaPlugin owner = plugin();
+        owner.getServer().getGlobalRegionScheduler().execute(owner, () -> deliverStaffPresence(notice));
+        return true;
+    }
+
+    private static boolean noticeAppliesToBackend(StaffPresenceNotice notice, String backend) {
+        return (!notice.inGame() || notice.concernsBackend(backend))
+                && (!notice.discord() || StaffPresenceNotice.DISCORD_BACKEND.equalsIgnoreCase(backend));
+    }
+
+    private void deliverStaffPresence(StaffPresenceNotice notice) {
+        if (notice.inGame()) {
+            JavaPlugin owner = plugin();
+            Component message = StaffMessageStyle.style(Component.text(notice.message()));
+            owner.getServer().getOnlinePlayers().forEach(player -> player.getScheduler().run(owner, task -> {
+                if (PaperStaffRankResolver.resolveIdentity(player::hasPermission).isPresent()
+                        && player.hasPermission("enthusiastaff.staffchat")) {
+                    player.sendMessage(message);
+                }
+            }, null));
+        }
+        DiscordSrvPresenceIntegration discord = discordSrvPresence.get();
+        if (notice.discord() && discord != null) {
+            discord.announceStaffPresence(notice.message());
+        }
+    }
+
     void bindChatChannel(PersistentChannelClient client) {
         PersistentChannelClient required = java.util.Objects.requireNonNull(client, "client");
         chatChannel.set(required);
@@ -349,8 +442,24 @@ final class PaperIntegrationManager implements Listener {
             watchdog.cancel();
         }
         closeRoseChatIntegration();
+        closeDiscordSrvPresence();
         deactivateMuteFallback();
         closeModerationProviders();
+    }
+
+    private void initializeDiscordSrvPresence() {
+        closeDiscordSrvPresence();
+        VanishManager vanish = dependencies.players().vanish();
+        DiscordSrvPresenceIntegration.discover(plugin(), vanish::hiddenFromPublic)
+                .ifPresent(integration -> {
+                    discordSrvPresence.set(integration);
+                    vanish.setPublicDepartureSink(integration::announceDeparture);
+                });
+    }
+
+    private void closeDiscordSrvPresence() {
+        dependencies.players().vanish().setPublicDepartureSink(ignored -> { });
+        resources.close("DiscordSRV vanish presence hook", discordSrvPresence.getAndSet(null));
     }
 
     void closeModerationProviders() {
@@ -397,7 +506,7 @@ final class PaperIntegrationManager implements Listener {
                     dependencies.evidence().muteEnforcement(),
                     dependencies.players().freeze(),
                     dependencies.players().visibility(),
-                    dependencies.players().vanish()::presenceStateReady,
+                    playerId -> !dependencies.players().vanish().hiddenFromPublic(playerId),
                     dependencies.evidence().chatContext().get(),
                     plugin(),
                     dependencies.stores().punishmentService(),
@@ -427,6 +536,14 @@ final class PaperIntegrationManager implements Listener {
             issue(ROSECHAT, "RoseChat or Discord chat bridge configuration is invalid");
             issue(ROSECHAT_AUTHORITY, "Discord chat authority configuration is invalid");
             plugin().getLogger().log(Level.SEVERE, "RoseChat integration configuration failed", exception);
+        } catch (LinkageError exception) {
+            rollbackDiscordChatTransport();
+            activateMuteFallback();
+            issue(ROSECHAT, "RoseChat is missing a compatible optional moderation API; staff plugin remains available without the RoseChat bridge");
+            issue(ROSECHAT_AUTHORITY, "RoseChat moderation bridge is unavailable; legacy chat authority remains active");
+            plugin().getLogger().log(Level.WARNING,
+                    "RoseChat moderation API is incompatible; keeping EnthusiaStaff enabled with the RoseChat bridge disabled",
+                    exception);
         }
     }
 
@@ -818,14 +935,19 @@ final class PaperIntegrationManager implements Listener {
             Supplier<OperationalMode> authoritativeMode,
             Supplier<OperationalMode> writeMode,
             AuthorizationPolicy authorization,
-            AtomicReasonPolicyRepository reasons
+            AtomicReasonPolicyRepository reasons,
+            java.util.function.Predicate<java.util.UUID> locallyAppliedStaffMode
     ) {
     }
 
     record Stores(
             Supplier<PunishmentService> punishmentService,
             Supplier<net.enthusia.staff.domain.application.PunishmentDraftWorkflow> punishmentDraftWorkflow,
+            Supplier<net.enthusia.staff.domain.application.PunishmentRequestService> punishmentRequests,
+            Supplier<net.enthusia.staff.domain.ports.StaffSessionStore> staffSessions,
+            Supplier<net.enthusia.staff.domain.ports.ReportStore> reportStore,
             Supplier<net.enthusia.staff.domain.ports.PlayerDirectory> players,
+            Supplier<net.enthusia.staff.domain.ports.DiscordModerationPersistenceStore> discordModerationStore,
             Supplier<EconomyJournalStore> economyJournal,
             Supplier<InventoryJournalStore> inventoryJournal
     ) {

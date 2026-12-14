@@ -6,7 +6,7 @@ Use this page for the staff-facing procedure. The three systems are related but 
 - **Vanish** controls who can see staff during an investigation.
 - **Freeze** temporarily restricts a player while staff investigate.
 
-For implementation status and source files, use [[Staff Tools, Investigations, and Player-State Safety]]. For packet/visibility internals, use [[Vanish Internals]]. For the advanced tester tool, use [[Cheat Tester]].
+For implementation status and source files, use [Staff Tools, Investigations, and Player State Safety](https://github.com/wsg138/EnthusiaStaff/wiki/Staff-Tools%2C-Investigations%2C-and-Player-State-Safety). For packet/visibility internals, use [Vanish Internals](https://github.com/wsg138/EnthusiaStaff/wiki/Vanish-Internals). For the advanced tester tool, use [Cheat Tester](https://github.com/wsg138/EnthusiaStaff/wiki/Cheat-Tester).
 
 > **Deployment boundary:** merged code and automated validation are not production acceptance. Use only the staff workflows approved for the live server, and do not infer Java/Bedrock/Folia/distributed acceptance from a command existing in source.
 
@@ -24,10 +24,12 @@ For implementation status and source files, use [[Staff Tools, Investigations, a
 /stafftools help
 /stafftools random
 /stafftools spectate <player>
+/stafftools follow <player>
+/stafftools flyspeed <1-10>
 /cheattester ...
 ```
 
-If a staff-state, storage, provider, scheduler, or recovery error appears, stop repeating the action and use [[Recovery and Troubleshooting]].
+If a staff-state, storage, provider, scheduler, or recovery error appears, stop repeating the action and use [Recovery and Troubleshooting](https://github.com/wsg138/EnthusiaStaff/wiki/Recovery-and-Troubleshooting).
 
 ## Staff mode
 
@@ -53,6 +55,10 @@ Fresh Staff Mode entry resolves visibility in this order: explicit command overr
 
 Mod, Developer, Admin, and Founder require an active Staff Mode session for normal vanish unless an explicitly unrestricted identity path applies. Helper has no full-vanish authority. Leaving Staff Mode disables the live vanish state but preserves the staff member's last intentional vanish preference for a later vanish-capable rank.
 
+Use the Staff Chat tool or `/staffchat` to switch between the staff channel and your regular RoseChat channel. A public message you intentionally send can be seen by that channel's members while you are vanished. Plain-text replies to moderation GUI prompts are intercepted before public chat and Discord relay, including punishment reasons, private notes and case searches.
+
+DiscordSRV hides real joins, quits and advancement announcements while you are vanished. Turning vanish on while visible uses the configured Discord leave announcement once. This also applies when Staff Mode enables vanish. Reconnecting while already vanished is silent.
+
 ### Before entering
 
 - Finish or leave normal combat first.
@@ -76,11 +82,28 @@ Spectator. After activation:
   mutation, and combat testing remain available while on duty and are audit-logged.
   This does not elevate Developer into Mod/Admin punishment or approval authority.
 
+While Staff Mode is active, every rank is prevented from activating pressure plates,
+tripwire, buttons, levers, and sculk shriekers by contact or use. Sculk sensors,
+calibrated sensors, and shriekers ignore vibrations attributed to staff or their
+projectiles. Other players and ambient vibrations still trigger these blocks normally.
+
 Changing game mode does not enter/leave Staff Mode and does not toggle vanish.
 The selected mode is the real Bukkit/Paper game mode. Spectator block phasing comes
 from actual Spectator mode; vanish itself does not add no-clip to Survival,
 Creative, or Adventure. When Staff Mode exits, the exact pre-Staff game mode from
 the durable snapshot is restored with the rest of the saved state.
+
+Vanish now honors that same rank-authorized mode selection. Admin and Founder keep
+their real Survival or Creative mode and its normal hotbar when enabling vanish;
+they can switch into or out of real Spectator without disabling vanish. Lower
+staff retain the Spectator-only restriction. Spectator itself uses Minecraft's
+spectator controls instead of the normal inventory hotbar.
+
+Java F3+N/F3+F4 shortcuts receive a client capability hint for Admin/Founder who
+already have `minecraft.command.gamemode`. No operator status or server command
+permission is granted. Real operators keep their existing status; loss of the
+rank or command permission clears the hint. The server still authorizes the
+requested mode, and vanilla keyboard shortcuts do not apply to Bedrock clients.
 
 ## Staff hotbar
 
@@ -98,7 +121,7 @@ The operational hotbar routes into existing commands/services; possessing the it
 | 8 | Staff Chat | Toggle configured staff channel | `/staffchat` |
 | 9 | Staff Tools Menu | Show available actions | `/stafftools` |
 
-Cheat Tester is merged behavior, not a reserved future slot. It remains an advanced evidence-only tool with its own permissions, recovery rules, fake-entity/provider behavior and fake-base controls. Read [[Cheat Tester]] before using or reviewing it.
+Cheat Tester is merged behavior, not a reserved future slot. It remains an advanced evidence-only tool with its own permissions, recovery rules, fake-entity/provider behavior and fake-base controls. Read [Cheat Tester](https://github.com/wsg138/EnthusiaStaff/wiki/Cheat-Tester) before using or reviewing it.
 
 Every tool interaction rechecks the active session, owner UUID/session token, current explicit rank, canonical slot/material and action permission. Command-backed actions then continue through their normal policy/provider/operational-mode boundary.
 
@@ -124,6 +147,8 @@ Random-teleport/cooldown settings under `staff-tools` are restart-owned; `/estaf
 
 `/stafftools spectate <player>` and the hotbar action share one path. The target must be an eligible player on the current backend and the target location is captured on the target's owning scheduler before the staff teleport.
 
+Use `/stafftools flyspeed 5` to make manual Staff Mode flight five times normal speed while tracking a fast target. Staff Mode and the spectate permission are required. `/stafftools flyspeed 1` returns to normal flight during the session. Leaving Staff Mode restores the flight speed saved on entry.
+
 Follow / Spectate does not own the staff member's game mode. It must not silently
 toggle Staff Mode or vanish, and lower-rank game-mode restrictions still apply. A
 safe refusal is preferable to cross-thread or state-ownership shortcuts.
@@ -134,7 +159,7 @@ Cheat Tester performs short, bounded evidence probes such as totem refill, no-fa
 
 It never issues a punishment automatically. State-changing testers journal recovery state before temporary mutations and must restore/verify owned state before becoming terminal.
 
-Commands, limits, permissions, fake-base behavior, ProtocolLib degradation and privacy rules are documented in [[Cheat Tester]].
+Commands, limits, permissions, fake-base behavior, ProtocolLib degradation and privacy rules are documented in [Cheat Tester](https://github.com/wsg138/EnthusiaStaff/wiki/Cheat-Tester).
 
 ## Vanish
 
@@ -148,7 +173,7 @@ Use vanish only when visible staff presence would interfere with a legitimate in
 
 Important limitation: hiding an entity through Paper does not automatically prove invisibility from every plugin, command suggestion, tab implementation, voice/chat provider, sound/particle effect, analytics surface or external API. Those are separate integration surfaces.
 
-For exact session fencing, rank reconciliation, Paper visibility, ProtocolLib player-info behavior and uncovered surfaces, read [[Vanish Internals]].
+For exact session fencing, rank reconciliation, Paper visibility, ProtocolLib player-info behavior and uncovered surfaces, read [Vanish Internals](https://github.com/wsg138/EnthusiaStaff/wiki/Vanish-Internals).
 
 ## Freeze
 
@@ -174,7 +199,7 @@ A fail-closed temporary restriction while durable freeze status is unavailable i
 
 Run `/staff` again. Safe exit marks the durable session as exiting, removes temporary staff tools, restores the original snapshot, verifies the restored state, and only then closes the session.
 
-Do not rebuild a failed restoration manually from memory, screenshots, or a new snapshot. Preserve the original durable recovery record and follow [[Recovery and Troubleshooting]].
+Do not rebuild a failed restoration manually from memory, screenshots, or a new snapshot. Preserve the original durable recovery record and follow [Recovery and Troubleshooting](https://github.com/wsg138/EnthusiaStaff/wiki/Recovery-and-Troubleshooting).
 
 ## When to stop
 
@@ -202,16 +227,16 @@ Restoration first verifies the original snapshot's SHA-256 integrity. It then co
 
 The invulnerability value is the stored entity flag paired with Bukkit's setter. Paper's computed damage-immunity getter also treats removed entities as immune, which can produce a false restoration mismatch during teleport processing. The reader is isolated to the verified Mojang-mapped Paper runtime methods and fails closed if those methods are unavailable. A failed restore remains available for a subsequent `/staff recover` attempt.
 
-The relevant command/tool permissions are listed in [[Commands and Permissions]]. Rank semantics are explained in [[Roles and Permissions|Rank-Authority]].
+The relevant command/tool permissions are listed in [Commands and Permissions](https://github.com/wsg138/EnthusiaStaff/wiki/Commands-and-Permissions). Rank semantics are explained in [Roles and Permissions](https://github.com/wsg138/EnthusiaStaff/wiki/Rank-Authority).
 
 A permission node is an entry gate, not a replacement for central rank/action policy. Staff-mode items and Discord/GUI surfaces must not become alternate authority implementations.
 
 ## Go deeper
 
-- [[Cheat Tester]] — tester controls, fake entities/bases, journaling and evidence interpretation.
-- [[Vanish Internals]] — visibility, scheduler and packet details.
-- [[Inventory and Confiscation Safety]] — player asset mutation/recovery.
-- [[Staff Tools, Investigations, and Player-State Safety]] — merged-main status and source map.
-- [[Commands and Permissions]] — command and node reference.
-- [[Recovery and Troubleshooting]] — failure handling.
-- [[Code Review Guide]] — developer/reviewer invariants.
+- [Cheat Tester](https://github.com/wsg138/EnthusiaStaff/wiki/Cheat-Tester) — tester controls, fake entities/bases, journaling and evidence interpretation.
+- [Vanish Internals](https://github.com/wsg138/EnthusiaStaff/wiki/Vanish-Internals) — visibility, scheduler and packet details.
+- [Inventory and Confiscation Safety](https://github.com/wsg138/EnthusiaStaff/wiki/Inventory-and-Confiscation-Safety) — player asset mutation/recovery.
+- [Staff Tools, Investigations, and Player State Safety](https://github.com/wsg138/EnthusiaStaff/wiki/Staff-Tools%2C-Investigations%2C-and-Player-State-Safety) — merged-main status and source map.
+- [Commands and Permissions](https://github.com/wsg138/EnthusiaStaff/wiki/Commands-and-Permissions) — command and node reference.
+- [Recovery and Troubleshooting](https://github.com/wsg138/EnthusiaStaff/wiki/Recovery-and-Troubleshooting) — failure handling.
+- [Code Review Guide](https://github.com/wsg138/EnthusiaStaff/wiki/Code-Review-Guide) — developer/reviewer invariants.

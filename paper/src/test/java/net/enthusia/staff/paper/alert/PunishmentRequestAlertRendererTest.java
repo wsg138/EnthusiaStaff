@@ -63,12 +63,13 @@ class PunishmentRequestAlertRendererTest {
         );
 
         Component message = renderer.render(claim, request, null, null).message();
-        ClickEvent event = findClick(message);
+        ClickEvent<?> event = findClick(message);
 
         assertNotNull(event);
         assertEquals(ClickEvent.Action.RUN_COMMAND, event.action());
-                assertEquals("/punish review " + request.requestId(), ClickEventTestValues.textValue(event));
-        assertTrue(plain(message).contains(PunishmentRequestAlertTestFixtures.TARGET_ID.toString()));
+        assertEquals("/punish review " + request.requestId(), ClickEventTestValues.textValue(event));
+        assertTrue(plain(message).contains("Unknown player"));
+        assertFalse(plain(message).contains(PunishmentRequestAlertTestFixtures.TARGET_ID.toString()));
     }
 
     @Test
@@ -115,12 +116,12 @@ class PunishmentRequestAlertRendererTest {
         return PlainTextComponentSerializer.plainText().serialize(component);
     }
 
-    private static ClickEvent findClick(Component component) {
+    private static ClickEvent<?> findClick(Component component) {
         if (component.clickEvent() != null) {
             return component.clickEvent();
         }
         for (Component child : component.children()) {
-            ClickEvent nested = findClick(child);
+            ClickEvent<?> nested = findClick(child);
             if (nested != null) {
                 return nested;
             }

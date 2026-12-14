@@ -2,28 +2,32 @@
 
 Reports give staff one place to review what a player reported, investigate it and
 record the outcome. A report is an investigation lead, not proof by itself. For
-implementation status and source navigation, see [[Moderation, Punishments, and Reports]].
+implementation status and source navigation, see [Moderation, Punishments, and Reports](https://github.com/wsg138/EnthusiaStaff/wiki/Moderation%2C-Punishments%2C-and-Reports).
 
-> **Current deployment boundary:** the repository contains `/report`, the staff
-> report inventory workflow, revision-safe state changes, retained provider-independent
-> evidence and text fallbacks. RoseChat private-message capture remains a later
-> integration package, Discord delivery remains separate, and production-like
-> multi-server acceptance is still deferred to staging.
+> **Current workflow boundary:** the merged repository contains `/report`, the staff report inventory workflow, revision-safe state changes, retained evidence and text fallbacks. StaffBot exposes authorized report review views. Additional report notification/evidence and case-integration work remains on open branches; do not assume every report, punishment reason or original message is retained or forwarded. Check the actual approved deployment and [Implementation Status](https://github.com/wsg138/EnthusiaStaff/wiki/Implementation-Status).
 
 ## Quick navigation
 
-- Ordinary staff workflow: [[Staff Quick Start|Moderator-Quick-Start]]
-- Punishing from a report: [[Punishment System]]
-- Privacy rules: [[Privacy and Data Handling]]
-- Incident response: [[Incident Playbooks]]
-- Feature status and source files: [[Moderation, Punishments, and Reports]]
-- Technical trace: [[Developer Code Guide]]
+- Ordinary staff workflow: [Staff Quick Start](https://github.com/wsg138/EnthusiaStaff/wiki/Moderator-Quick-Start)
+- Punishing from a report: [Punishment System](https://github.com/wsg138/EnthusiaStaff/wiki/Punishment-System)
+- Privacy rules: [Privacy and Data Handling](https://github.com/wsg138/EnthusiaStaff/wiki/Privacy-and-Data-Handling)
+- Incident response: [Incident Playbooks](https://github.com/wsg138/EnthusiaStaff/wiki/Incident-Playbooks)
+- Feature status and source files: [Moderation, Punishments, and Reports](https://github.com/wsg138/EnthusiaStaff/wiki/Moderation%2C-Punishments%2C-and-Reports)
+- Technical trace: [Developer Code Guide](https://github.com/wsg138/EnthusiaStaff/wiki/Developer-Code-Guide)
 
 ## Player report command
 
 ```text
-/report <player|uuid> <reason-id> <description>
+/report <player>
+# Choose a category, then a clearly named reason, then click the description prompt
+/report describe <what happened>
 ```
+
+Report reason names are displayed in title case with spaces (for example,
+"Combat Cheating"), while internal reason IDs stay unchanged. The reason
+selection expires after five minutes or when the reporting player disconnects.
+Choosing a reason does not submit a report until a description is provided.
+The legacy full command form remains supported for integrations.
 
 The target is not notified and is not told who submitted the report. The target
 may be offline as long as it exists in the authoritative player directory.
@@ -45,6 +49,8 @@ A valid duplicate merge is considered before ordinary cooldown rejection so new
 evidence can be preserved without creating a second report/notification.
 
 ## Staff report interface
+
+Read the report before claiming; coordinate one primary handler. A submitted punishment request is not a completed sanction, and a report must not be closed as a confirmed violation merely because a review was opened. See [Staff Handbook](https://github.com/wsg138/EnthusiaStaff/wiki/Staff-Handbook) for evidence/note examples.
 
 Running `/reports` as a player with `enthusiastaff.reports.manage` opens the staff
 inventory interface. It provides these queues:
@@ -241,10 +247,15 @@ a violation occurred, what action was taken and whether follow-up remains.
 
 ## Related pages
 
-- [[Staff Handbook]]
-- [[Staff Quick Start|Moderator-Quick-Start]]
-- [[Helper Guide]]
-- [[Punishment System]]
-- [[Incident Playbooks]]
-- [[Privacy and Data Handling]]
-- [[Moderation, Punishments, and Reports]]
+- [Staff Handbook](https://github.com/wsg138/EnthusiaStaff/wiki/Staff-Handbook)
+- [Staff Quick Start](https://github.com/wsg138/EnthusiaStaff/wiki/Moderator-Quick-Start)
+- [Helper Guide](https://github.com/wsg138/EnthusiaStaff/wiki/Helper-Guide)
+- [Punishment System](https://github.com/wsg138/EnthusiaStaff/wiki/Punishment-System)
+- [Incident Playbooks](https://github.com/wsg138/EnthusiaStaff/wiki/Incident-Playbooks)
+- [Privacy and Data Handling](https://github.com/wsg138/EnthusiaStaff/wiki/Privacy-and-Data-Handling)
+- [Moderation, Punishments, and Reports](https://github.com/wsg138/EnthusiaStaff/wiki/Moderation%2C-Punishments%2C-and-Reports)
+
+
+## Discord and AI review
+
+Use the authorized StaffBot `/review-queue` report view when it is configured for your role. It is not blanket authority to review other queue types. Avoid copying private report content into public channels. [AI Moderation Review](https://github.com/wsg138/EnthusiaStaff/wiki/AI-Moderation-Review) is a separate queue: an AI item can inform investigation but does not prove a player report or authorize a punishment.

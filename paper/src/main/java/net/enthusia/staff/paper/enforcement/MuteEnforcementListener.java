@@ -10,6 +10,7 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -19,6 +20,7 @@ import java.util.logging.Level;
 import net.enthusia.staff.domain.OperationalMode;
 import net.enthusia.staff.domain.player.PlayerPlatform;
 import net.enthusia.staff.domain.ports.PlayerDirectory;
+import net.enthusia.staff.domain.ports.AltMuteEvasionAlertStore;
 import net.enthusia.staff.domain.ports.SanctionLookup;
 import net.enthusia.staff.domain.sanction.ActiveSanction;
 import net.enthusia.staff.domain.sanction.SanctionType;
@@ -47,6 +49,7 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
     private static final Duration CACHE_TTL = Duration.ofSeconds(45);
     private static final Set<SanctionType> MUTE_TYPES = Set.of(SanctionType.MUTE, SanctionType.PUBLIC_MUTE);
     private static final long NEXT_TICK = 1L;
+    private static final Duration ATTEMPT_THROTTLE = Duration.ofMinutes(5);
 
     private final JavaPlugin plugin;
     private final Clock clock;
@@ -55,8 +58,11 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
     private final Supplier<SanctionLookup> sanctions;
     private final Supplier<PlayerDirectory> players;
     private final ExecutorService workers;
+    private final Supplier<AltMuteEvasionAlertStore> muteEvasionAlerts;
+    private final ConcurrentHashMap<UUID, Instant> lastMuteEvasionAlert = new ConcurrentHashMap<>();
     private final PaperPlayerPlatformResolver platforms;
     private final PlayerMessageDispatcher messages;
+    private final DiscordMuteVerifier discordMutes;
     private final ConcurrentHashMap<UUID, Entry> cache = new ConcurrentHashMap<>();
     private ScheduledTask refreshTask;
 
@@ -69,6 +75,19 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
             Supplier<PlayerDirectory> players,
             ExecutorService workers
     ) {
+        this(plugin, clock, serverId, mode, sanctions, players, workers, () -> null);
+    }
+
+    public MuteEnforcementListener(
+            JavaPlugin plugin,
+            Clock clock,
+            String serverId,
+            Supplier<OperationalMode> mode,
+            Supplier<SanctionLookup> sanctions,
+            Supplier<PlayerDirectory> players,
+            ExecutorService workers,
+            Supplier<AltMuteEvasionAlertStore> muteEvasionAlerts
+    ) {
         this.plugin = plugin;
         this.clock = clock;
         this.serverId = serverId;
@@ -76,8 +95,11 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
         this.sanctions = sanctions;
         this.players = players;
         this.workers = workers;
+        this.muteEvasionAlerts = Objects.requireNonNull(muteEvasionAlerts, "muteEvasionAlerts");
         this.platforms = PaperPlayerPlatformResolver.discover(plugin);
         this.messages = new PlayerMessageDispatcher(plugin);
+        this.discordMutes = new DiscordMuteVerifier(
+                mode, sanctions, workers, clock, plugin.getLogger(), Duration.ofSeconds(2), 32);
     }
 
     public void start() {
@@ -149,6 +171,7 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
     @EventHandler(priority = EventPriority.MONITOR)
     public void onQuit(PlayerQuitEvent event) {
         cache.remove(event.getPlayer().getUniqueId());
+        lastMuteEvasionAlert.remove(event.getPlayer().getUniqueId());
     }
 
     @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
@@ -168,6 +191,12 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
         }
         Entry entry = cache.get(player.getUniqueId());
         if (entry == null || entry.validUntil().isBefore(clock.instant())) {
+            if (player.hasPermission(VERIFICATION_OVERRIDE_PERMISSION)) {
+                // Explicit operator override applies only while verification is unavailable,
+                // not when an authoritative MUTE or PUBLIC_MUTE has been confirmed.
+                refresh(player);
+                return;
+            }
             cancellation.accept(true);
             notifyPlayer(player, "Your moderation status is still being verified. Please try again shortly.");
             refresh(player);
@@ -176,12 +205,62 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
         if (!entry.active().isEmpty()) {
             cancellation.accept(true);
             ActiveSanction mute = preferredMute(entry.active());
-            String expiration = mute.expiresAt().map(Instant::toString).orElse("permanent");
+            recordInheritedMuteAttempt(player.getUniqueId(), mute);
             String prefix = mute.type() == SanctionType.PUBLIC_MUTE
                     ? "You are muted from public chat"
                     : "You are muted";
-            notifyPlayer(player, prefix + " (case " + mute.caseId() + ", expires " + expiration + ").");
+            String detail = mute.expiresAt()
+                    .map(end -> "Time left: " + MuteTimeFormat.remaining(clock.instant(), end)
+                            + " (ends " + MuteTimeFormat.endTime(end) + ")")
+                    .orElse("This mute is permanent");
+            notifyPlayer(player, prefix + " (case " + mute.caseId() + "). " + detail + ".");
+        } else {
+            recordSuspectedChat(player.getUniqueId());
         }
+    }
+
+    private void recordSuspectedChat(UUID playerId) {
+        Instant now = clock.instant();
+        Instant last = lastMuteEvasionAlert.putIfAbsent(playerId, now);
+        if (last != null && (last.plus(ATTEMPT_THROTTLE).isAfter(now)
+                || !lastMuteEvasionAlert.replace(playerId, last, now))) {
+            return;
+        }
+        submit(() -> {
+            try {
+                AltMuteEvasionAlertStore alerts = muteEvasionAlerts.get();
+                if (alerts != null) {
+                    alerts.recordSuspectedChat(playerId, serverId, now);
+                }
+            } catch (RuntimeException exception) {
+                plugin.getLogger().log(Level.WARNING, "Suspected-alt chat review lookup failed", exception);
+            }
+        });
+    }
+
+    private void recordInheritedMuteAttempt(UUID playerId, ActiveSanction mute) {
+        if (mute.inheritedFrom().isEmpty()) {
+            return;
+        }
+        Instant now = clock.instant();
+        Instant prior = lastMuteEvasionAlert.putIfAbsent(playerId, now);
+        if (prior != null) {
+            if (prior.plus(ATTEMPT_THROTTLE).isAfter(now)
+                    || !lastMuteEvasionAlert.replace(playerId, prior, now)) {
+                return;
+            }
+        }
+        submit(() -> {
+            try {
+                AltMuteEvasionAlertStore alerts = muteEvasionAlerts.get();
+                if (alerts != null) {
+                    alerts.recordBlockedChat(playerId, mute, serverId, now);
+                }
+            } catch (RuntimeException exception) {
+                plugin.getLogger().log(Level.WARNING,
+                        "Unable to record blocked chat by an inherited-muted account", exception);
+            }
+        });
     }
 
     private static ActiveSanction preferredMute(List<ActiveSanction> active) {
@@ -219,6 +298,10 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
                 : CachedMuteStatus.PUBLIC_MUTED;
     }
 
+    public CompletionStage<CachedMuteStatus> verifyDiscordStatus(UUID playerId) {
+        return discordMutes.verify(playerId);
+    }
+
     private void refresh(UUID playerId) {
         submit(() -> refreshNow(playerId));
     }
@@ -252,10 +335,12 @@ public final class MuteEnforcementListener implements Listener, AutoCloseable {
 
     @Override
     public void close() {
+        discordMutes.close();
         if (refreshTask != null) {
             refreshTask.cancel();
         }
         cache.clear();
+        lastMuteEvasionAlert.clear();
     }
 
     private record Entry(List<ActiveSanction> active, Instant validUntil) {

@@ -35,6 +35,10 @@ public final class StaffStateCodec {
         if (player == null || serverId == null || !serverId.matches("[A-Za-z0-9_-]{1,64}")) {
             throw new IllegalArgumentException("valid player and server ID are required");
         }
+        // A zero-health snapshot cannot be restored safely; wait for respawn before entering or rebinding.
+        if (player.isDead() || !Double.isFinite(player.getHealth()) || player.getHealth() <= 0) {
+            throw new IllegalStateException("cannot capture staff state while the player is dead or has invalid health");
+        }
         try {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             try (DataOutputStream output = new DataOutputStream(bytes)) {
@@ -180,6 +184,24 @@ public final class StaffStateCodec {
     private static void validateHeader(DataInputStream input) throws IOException {
         if (input.readInt() != MAGIC || input.readInt() != SCHEMA_VERSION) {
             throw new IllegalArgumentException("staff snapshot schema is unsupported");
+        }
+    }
+
+    /** Header inspection only; the read-only store separately verifies the full database digest. */
+    public String inspectedBackend(int schema, byte[] header) {
+        if (schema != SCHEMA_VERSION || header == null || header.length == 0 || header.length > 74) {
+            throw new IllegalArgumentException("snapshot header or schema mismatch");
+        }
+        try (DataInputStream input = new DataInputStream(new ByteArrayInputStream(header))) {
+            validateHeader(input);
+            String backend = input.readUTF();
+            if (!backend.matches("[A-Za-z0-9_-]{1,64}")
+                    || net.enthusia.staff.domain.staff.StaffSessionOwnership.detached(backend)) {
+                throw new IllegalArgumentException("snapshot backend is invalid");
+            }
+            return backend;
+        } catch (IOException exception) {
+            throw new IllegalArgumentException("snapshot header is incomplete", exception);
         }
     }
 

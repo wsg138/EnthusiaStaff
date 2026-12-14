@@ -1,7 +1,7 @@
 package net.enthusia.staff.paper.alert;
 
+import net.enthusia.staff.domain.player.PlayerNames;
 import java.util.Objects;
-import java.util.UUID;
 import net.enthusia.staff.domain.application.PunishmentApprovalRequest;
 import net.enthusia.staff.domain.application.PunishmentRequestAlertAudience;
 import net.enthusia.staff.domain.application.PunishmentRequestAlertClaim;
@@ -12,8 +12,12 @@ import net.enthusia.staff.domain.auth.Actor;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
+import net.kyori.adventure.text.format.TextColor;
 
 public final class PunishmentRequestAlertRenderer {
+    private static final TextColor THEME_GOLD = TextColor.color(0xFFCF1F);
+    private static final TextColor THEME_CREAM = TextColor.color(0xFFF6E0);
+    private static final TextColor THEME_COPPER = TextColor.color(0xF2B66D);
     public PunishmentRequestAlertPresentation render(
             PunishmentRequestAlertClaim claim,
             PunishmentApprovalRequest request,
@@ -24,8 +28,8 @@ public final class PunishmentRequestAlertRenderer {
         Objects.requireNonNull(request, "request");
         PunishmentRequestAlertIntent intent = claim.intent();
         validate(intent, request);
-        String target = fallback(targetName, request.proposal().targetId());
-        String actor = fallback(lifecycleActorName, intent.occurrence().actorId());
+        String target = PlayerNames.display(targetName);
+        String actor = PlayerNames.display(lifecycleActorName);
         Component message = switch (intent.audience()) {
             case DIRECT_RECIPIENT -> direct(intent, request, target, actor);
             case ELIGIBLE_REVIEWERS -> reviewer(intent, request, target, actor);
@@ -72,25 +76,23 @@ public final class PunishmentRequestAlertRenderer {
             String target,
             String actor
     ) {
-        Component heading = Component.text(reviewerHeading(intent.eventType()), NamedTextColor.GOLD);
-        Component details = baseDetails(request, target)
-                .append(line("Requester: " + request.proposal().requester().displayName()))
-                .append(line("Required reviewer: " + request.proposal().requiredRank()))
-                .append(line("Expires: " + request.expiresAt()));
+        Component message = Component.text(reviewerHeading(intent.eventType()), NamedTextColor.GOLD)
+                .append(line("Player: " + target + " | " + request.proposal().publicReason()))
+                .append(line("Requested by " + request.proposal().requester().displayName()
+                        + " | ID: " + request.requestId()));
         if (intent.eventType() == PunishmentRequestLifecycleEventType.REQUEST_CLAIMED) {
-            details = details.append(line("Claimed by: " + actor));
+            message = message.append(line("In review by " + actor));
         }
         if (hasCase(intent.eventType())) {
-            details = details.append(line("Case: " + request.resultingCaseId()));
+            message = message.append(line("Case: " + request.resultingCaseId()));
         }
         if (request.status() == PunishmentRequestStatus.PENDING) {
-            String command = "/punish review " + request.requestId();
-            details = details.append(Component.newline()).append(
-                    Component.text("[Open request]", NamedTextColor.AQUA)
-                            .clickEvent(ClickEvent.runCommand(command))
+            message = message.append(Component.newline()).append(
+                    Component.text("[Review request]", THEME_GOLD)
+                            .clickEvent(ClickEvent.runCommand("/punish review " + request.requestId()))
             );
         }
-        return heading.append(details);
+        return message;
     }
 
     private static Component operational(
@@ -101,7 +103,7 @@ public final class PunishmentRequestAlertRenderer {
     ) {
         Component heading = Component.text(
                 "Punishment request lifecycle: " + intent.eventType(),
-                NamedTextColor.LIGHT_PURPLE
+                THEME_COPPER
         );
         Component details = baseDetails(request, target)
                 .append(line("Requester: " + request.proposal().requester().displayName()))
@@ -124,7 +126,7 @@ public final class PunishmentRequestAlertRenderer {
     }
 
     private static Component line(String value) {
-        return Component.newline().append(Component.text(value, NamedTextColor.GRAY));
+        return Component.newline().append(Component.text(value, THEME_CREAM));
     }
 
     private static String reviewerHeading(PunishmentRequestLifecycleEventType eventType) {
@@ -141,13 +143,6 @@ public final class PunishmentRequestAlertRenderer {
     private static boolean hasCase(PunishmentRequestLifecycleEventType eventType) {
         return eventType == PunishmentRequestLifecycleEventType.REQUEST_APPROVED
                 || eventType == PunishmentRequestLifecycleEventType.REQUEST_EXTERNALLY_FULFILLED;
-    }
-
-    private static String fallback(String name, UUID playerId) {
-        if (name != null && !name.isBlank()) {
-            return name;
-        }
-        return playerId == null ? "unknown" : playerId.toString();
     }
 
     private static void validate(PunishmentRequestAlertIntent intent, PunishmentApprovalRequest request) {

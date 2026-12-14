@@ -25,6 +25,9 @@ import net.enthusia.staff.domain.website.PunishmentCodeBinding;
 
 final class WebsiteApiRouter {
     private static final String ACCOUNT_ID = "accountId";
+    private static final String DISCORD_USER_ID = "discordUserId";
+    private static final String WEBSITE_ACCOUNTS = "/v1/website/accounts";
+    private static final String WEBSITE_ACCOUNTS_LINK = "/v1/website/accounts/link";
     private static final String ACTOR_ACCOUNT_ID = "actorAccountId";
     private static final String ACTOR_RANK = "actorRank";
     private static final String CASE_ID = "caseId";
@@ -43,6 +46,8 @@ final class WebsiteApiRouter {
     private static final String ELIGIBLE_APPEALS_PATH = APPEAL_PREFIX + "eligible";
     private static final String MINE_APPEALS_PATH = APPEAL_PREFIX + "mine";
     private static final String SUBMIT_APPEAL_PATH = APPEAL_PREFIX + "submit";
+    private static final String LINKED_APPEALS_PATH = APPEAL_PREFIX + "linked";
+    private static final String LINKED_SUBMIT_APPEAL_PATH = LINKED_APPEALS_PATH + "/submit";
     private static final String EDIT_APPEAL_SUFFIX = "/edit";
     private static final String REVIEW_PREFIX = APPEAL_PREFIX + "reviewer/";
     private static final String REVIEW_APPEALS_PATH = REVIEW_PREFIX + "list";
@@ -62,6 +67,12 @@ final class WebsiteApiRouter {
     private static final Set<String> MINE_FIELDS = Set.of(ACCOUNT_ID);
     private static final Set<String> SUBMIT_FIELDS = Set.of(
             PUNISHMENT_ID, ACCOUNT_ID, "username", "reason", IDEMPOTENCY_KEY
+    );
+    private static final Set<String> LINKED_FIELDS = Set.of(
+            DISCORD_USER_ID, "scope", "minecraftUuid", "cursor"
+    );
+    private static final Set<String> LINKED_SUBMIT_FIELDS = Set.of(
+            PUNISHMENT_ID, ACCOUNT_ID, "reason", IDEMPOTENCY_KEY, DISCORD_USER_ID, "minecraftUuid"
     );
     private static final Set<String> EDIT_FIELDS = Set.of(
             ACCOUNT_ID, EXPECTED_VERSION, "reason", IDEMPOTENCY_KEY
@@ -86,6 +97,12 @@ final class WebsiteApiRouter {
     private final WebsiteAppealEndpoint appeals;
     private final WebsiteAppealWorkflowEndpoint appealWorkflow;
     private final PolicyV2PublicWebsiteView policyV2Public;
+    private WebsiteAccountReader accounts;
+
+    WebsiteApiRouter withAccounts(WebsiteAccountReader reader) {
+        this.accounts = java.util.Objects.requireNonNull(reader);
+        return this;
+    }
 
     WebsiteApiRouter(
             WebsiteModerationStore store,
@@ -154,6 +171,25 @@ final class WebsiteApiRouter {
             Headers headers,
             byte[] body
     ) {
+        if (java.util.Objects.equals(path, WEBSITE_ACCOUNTS) && accounts != null) {
+            requireNoQuery(query);
+            ObjectNode input = decoder.jsonBody(headers, body, Set.of(DISCORD_USER_ID));
+            String discordId = decoder.text(input, DISCORD_USER_ID, 20);
+            if (!discordId.matches("[1-9][0-9]{15,19}")) {
+                throw badRequest("INVALID_DISCORD_ID", "Discord identity is invalid");
+            }
+            return accounts.read(discordId);
+        }
+        if (java.util.Objects.equals(path, WEBSITE_ACCOUNTS_LINK) && accounts != null) {
+            requireNoQuery(query);
+            ObjectNode input = decoder.jsonBody(headers, body, Set.of(DISCORD_USER_ID, "action", "requestId"));
+            String discordId = decoder.text(input, DISCORD_USER_ID, 20);
+            if (!discordId.matches("[1-9][0-9]{15,19}")) throw badRequest("INVALID_DISCORD_ID", "Discord identity is invalid");
+            String action = decoder.text(input, "action", 10);
+            if ("START".equals(action)) return accounts.start(discordId);
+            if ("POLL".equals(action)) return accounts.status(discordId, decoder.text(input, "requestId", 64));
+            throw badRequest("INVALID_LINK_ACTION", "Link action is invalid");
+        }
         if (CLAIM_PATH.equals(path)) {
             requireNoQuery(query);
             return claim(headers, body);
@@ -181,6 +217,12 @@ final class WebsiteApiRouter {
         }
         if (SUBMIT_APPEAL_PATH.equals(path)) {
             return appealWorkflow.submit(decoder.jsonBody(headers, body, SUBMIT_FIELDS));
+        }
+        if (LINKED_APPEALS_PATH.equals(path)) {
+            return appealWorkflow.linked(decoder.jsonBody(headers, body, LINKED_FIELDS));
+        }
+        if (LINKED_SUBMIT_APPEAL_PATH.equals(path)) {
+            return appealWorkflow.submitLinked(decoder.jsonBody(headers, body, LINKED_SUBMIT_FIELDS));
         }
         if (ACCEPT_APPEAL_PATH.equals(path)) {
             ObjectNode input = decoder.jsonBody(headers, body, ACCEPT_FIELDS);

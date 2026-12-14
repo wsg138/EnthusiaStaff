@@ -3,14 +3,17 @@ package net.enthusia.staff.paper.report;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.Function;
 import net.enthusia.staff.domain.report.ReportAction;
 import net.enthusia.staff.domain.report.ReportDetails;
 import net.enthusia.staff.domain.report.ReportQueue;
 import net.enthusia.staff.domain.report.ReportState;
 import net.enthusia.staff.domain.report.ReportSummary;
+import net.enthusia.staff.paper.presentation.StaffMessageStyle;
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.format.NamedTextColor;
 import org.bukkit.Bukkit;
+import org.bukkit.OfflinePlayer;
+import org.bukkit.entity.Player;
 import org.bukkit.Material;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
@@ -23,6 +26,14 @@ final class ReportGuiRenderer {
     private static final String QUEUE_KEY_PREFIX = "queue-";
 
     Inventory render(ReportGuiState state, ReportGuiConfiguration configuration) {
+        return render(state, configuration, ReportGuiRenderer::displayName);
+    }
+
+    Inventory render(
+            ReportGuiState state,
+            ReportGuiConfiguration configuration,
+            Function<UUID, String> names
+    ) {
         ReportGuiHolder holder = new ReportGuiHolder(state, configuration);
         Inventory inventory = Bukkit.createInventory(
                 holder,
@@ -32,9 +43,9 @@ final class ReportGuiRenderer {
         holder.attach(inventory);
         fillControls(inventory, configuration);
         if (state instanceof ReportGuiState.Queue queue) {
-            renderQueue(inventory, queue, configuration);
+            renderQueue(inventory, queue, configuration, names);
         } else if (state instanceof ReportGuiState.Detail detail) {
-            renderDetail(inventory, detail, configuration);
+            renderDetail(inventory, detail, configuration, names);
         } else if (state instanceof ReportGuiState.Review review) {
             renderReview(inventory, review, configuration);
         }
@@ -44,11 +55,12 @@ final class ReportGuiRenderer {
     private static void renderQueue(
             Inventory inventory,
             ReportGuiState.Queue state,
-            ReportGuiConfiguration configuration
+            ReportGuiConfiguration configuration,
+            Function<UUID, String> names
     ) {
         int pageSize = configuration.pageSize();
         int offset = state.queuePage() * pageSize;
-        renderQueueEntries(inventory, state, configuration, pageSize, offset);
+        renderQueueEntries(inventory, state, configuration, pageSize, offset, names);
         renderQueueControls(inventory, state.queue(), configuration);
         renderQueueNavigation(inventory, state, configuration, pageSize);
     }
@@ -58,22 +70,24 @@ final class ReportGuiRenderer {
             ReportGuiState.Queue state,
             ReportGuiConfiguration configuration,
             int pageSize,
-            int offset
+            int offset,
+            Function<UUID, String> names
     ) {
         for (int index = 0; index < pageSize && offset + index < state.reports().size(); index++) {
             ReportSummary summary = state.reports().get(offset + index);
             inventory.setItem(configuration.contentSlots().get(index), item(
                     stateMaterial(summary.state(), configuration),
-                    summary.reasonId(),
+                    net.enthusia.staff.domain.report.ReportReasonLabel.display(summary.reasonId()),
                     List.of(
-                            Component.text("Target: " + summary.targetId(), NamedTextColor.WHITE),
-                            Component.text("State: " + summary.state(), NamedTextColor.GRAY),
-                            Component.text("Assigned: " + summary.assignedTo().map(UUID::toString).orElse("none"),
-                                    NamedTextColor.GRAY),
-                            Component.text("Server: " + summary.serverId(), NamedTextColor.DARK_GRAY),
-                            Component.text("Updated: " + summary.updatedAt(), NamedTextColor.DARK_GRAY),
-                            Component.text("Revision: " + summary.revision(), NamedTextColor.DARK_GRAY),
-                            Component.text(configuration.message("click-inspect"), NamedTextColor.YELLOW)
+                            Component.text("Target: " + names.apply(summary.targetId()), StaffMessageStyle.THEME_CREAM),
+                            Component.text("Reporter: " + names.apply(summary.reporterId()), StaffMessageStyle.THEME_MUTED),
+                            Component.text("State: " + summary.state(), StaffMessageStyle.THEME_MUTED),
+                            Component.text("Assigned: " + summary.assignedTo().map(names).orElse("none"),
+                                    StaffMessageStyle.THEME_MUTED),
+                            Component.text("Server: " + summary.serverId(), StaffMessageStyle.THEME_MUTED),
+                            Component.text("Updated: " + summary.updatedAt(), StaffMessageStyle.THEME_MUTED),
+                            Component.text("Report ID: " + shortId(summary.reportId()), StaffMessageStyle.THEME_MUTED),
+                            Component.text(configuration.message("click-inspect"), StaffMessageStyle.THEME_GOLD)
                     )
             ));
         }
@@ -113,7 +127,7 @@ final class ReportGuiRenderer {
             inventory.setItem(configuration.slot("empty"), item(
                     configuration.material("empty"),
                     configuration.message("empty-title"),
-                    List.of(Component.text(configuration.message("empty-lore"), NamedTextColor.GRAY))
+                    List.of(Component.text(configuration.message("empty-lore"), StaffMessageStyle.THEME_MUTED))
             ));
         }
     }
@@ -121,12 +135,13 @@ final class ReportGuiRenderer {
     private static void renderDetail(
             Inventory inventory,
             ReportGuiState.Detail state,
-            ReportGuiConfiguration configuration
+            ReportGuiConfiguration configuration,
+            Function<UUID, String> names
     ) {
         ReportDetails details = state.details();
         ReportSummary summary = details.summary();
-        renderDetailHeader(inventory, summary, configuration);
-        renderDetailIdentity(inventory, details, configuration);
+        renderDetailHeader(inventory, summary, configuration, names);
+        renderDetailIdentity(inventory, details, configuration, names);
         renderDetailEvidence(inventory, details, configuration);
         renderQueueControls(inventory, state.queue(), configuration);
         renderDetailNavigation(inventory, configuration);
@@ -136,17 +151,21 @@ final class ReportGuiRenderer {
     private static void renderDetailHeader(
             Inventory inventory,
             ReportSummary summary,
-            ReportGuiConfiguration configuration
+            ReportGuiConfiguration configuration,
+            Function<UUID, String> names
     ) {
         inventory.setItem(configuration.slot("detail-header"), item(
                 stateMaterial(summary.state(), configuration),
-                "Report " + summary.reportId(),
+                "Report " + shortId(summary.reportId()),
                 List.of(
-                        Component.text(summary.reasonId(), NamedTextColor.WHITE),
-                        Component.text("State: " + summary.state(), NamedTextColor.GRAY),
-                        Component.text("Revision: " + summary.revision(), NamedTextColor.DARK_GRAY),
-                        Component.text("Created: " + summary.createdAt(), NamedTextColor.DARK_GRAY),
-                        Component.text("Updated: " + summary.updatedAt(), NamedTextColor.DARK_GRAY)
+                        Component.text(net.enthusia.staff.domain.report.ReportReasonLabel.display(summary.reasonId()), StaffMessageStyle.THEME_CREAM),
+                        Component.text("Reporter: " + names.apply(summary.reporterId()), StaffMessageStyle.THEME_MUTED),
+                        Component.text("Target: " + names.apply(summary.targetId()), StaffMessageStyle.THEME_CREAM),
+                        Component.text("Report ID: " + summary.reportId(), StaffMessageStyle.THEME_MUTED),
+                        Component.text("State: " + summary.state(), StaffMessageStyle.THEME_MUTED),
+                        Component.text("Revision: " + summary.revision(), StaffMessageStyle.THEME_MUTED),
+                        Component.text("Created: " + summary.createdAt(), StaffMessageStyle.THEME_MUTED),
+                        Component.text("Updated: " + summary.updatedAt(), StaffMessageStyle.THEME_MUTED)
                 )
         ));
     }
@@ -154,27 +173,34 @@ final class ReportGuiRenderer {
     private static void renderDetailIdentity(
             Inventory inventory,
             ReportDetails details,
-            ReportGuiConfiguration configuration
+            ReportGuiConfiguration configuration,
+            Function<UUID, String> names
     ) {
         ReportSummary summary = details.summary();
         inventory.setItem(configuration.slot("detail-reporter"), item(
                 configuration.material("reporter"),
                 configuration.message("reporter"),
-                List.of(Component.text(summary.reporterId().toString(), NamedTextColor.GRAY))
+                List.of(
+                        Component.text("Username: " + names.apply(summary.reporterId()), StaffMessageStyle.THEME_CREAM),
+                        Component.text("Private staff-only report", StaffMessageStyle.THEME_MUTED)
+                )
         ));
         inventory.setItem(configuration.slot("detail-target"), item(
                 configuration.material("target"),
                 configuration.message("target"),
-                List.of(Component.text(summary.targetId().toString(), NamedTextColor.GRAY))
+                List.of(
+                        Component.text("Username: " + names.apply(summary.targetId()), StaffMessageStyle.THEME_CREAM),
+                        Component.text("Identity verified internally", StaffMessageStyle.THEME_MUTED)
+                )
         ));
         inventory.setItem(configuration.slot("detail-location"), item(
                 configuration.material("location"),
                 configuration.message("location-context"),
                 List.of(
-                        Component.text("Server: " + summary.serverId(), NamedTextColor.GRAY),
-                        Component.text("World: " + details.worldId().orElse("unavailable"), NamedTextColor.GRAY),
+                        Component.text("Server: " + summary.serverId(), StaffMessageStyle.THEME_MUTED),
+                        Component.text("World: " + details.worldId().orElse("unavailable"), StaffMessageStyle.THEME_MUTED),
                         Component.text("Exact coordinates require the sensitive evidence permission and text view.",
-                                NamedTextColor.YELLOW)
+                                StaffMessageStyle.THEME_GOLD)
                 )
         ));
     }
@@ -188,12 +214,13 @@ final class ReportGuiRenderer {
                 configuration.material("evidence"),
                 configuration.message("captured-evidence"),
                 List.of(
-                        Component.text("Public chat: " + details.publicChatSnapshots().size(), NamedTextColor.GRAY),
+                        Component.text("Public chat: " + details.publicChatSnapshots().size(), StaffMessageStyle.THEME_MUTED),
                         Component.text("Private messages: " + details.privateMessageSnapshots().size(),
-                                NamedTextColor.GRAY),
+                                StaffMessageStyle.THEME_MUTED),
                         Component.text("Client snapshots: " + details.clientEvidenceSnapshots().size(),
-                                NamedTextColor.GRAY),
-                        Component.text(configuration.message("sensitive-evidence"), NamedTextColor.YELLOW)
+                                StaffMessageStyle.THEME_MUTED),
+                        Component.text("Click to choose evidence to inspect", StaffMessageStyle.THEME_GOLD),
+                        Component.text(configuration.message("sensitive-evidence"), StaffMessageStyle.THEME_MUTED)
                 )
         ));
         inventory.setItem(configuration.slot("detail-description"), item(
@@ -255,8 +282,8 @@ final class ReportGuiRenderer {
                     actionMaterial(action, configuration),
                     actionName(action, configuration),
                     List.of(
-                            Component.text(actionDescription(action, configuration), NamedTextColor.GRAY),
-                            Component.text(configuration.message("private-note-required"), NamedTextColor.YELLOW)
+                            Component.text(actionDescription(action, configuration), StaffMessageStyle.THEME_MUTED),
+                            Component.text(configuration.message("private-note-required"), StaffMessageStyle.THEME_GOLD)
                     )
             ));
         }
@@ -272,15 +299,15 @@ final class ReportGuiRenderer {
                 stateMaterial(summary.state(), configuration),
                 "Report " + summary.reportId(),
                 List.of(
-                        Component.text(summary.reasonId(), NamedTextColor.WHITE),
-                        Component.text("Expected revision: " + summary.revision(), NamedTextColor.YELLOW),
-                        Component.text("Current state: " + summary.state(), NamedTextColor.GRAY)
+                        Component.text(net.enthusia.staff.domain.report.ReportReasonLabel.display(summary.reasonId()), StaffMessageStyle.THEME_CREAM),
+                        Component.text("Expected revision: " + summary.revision(), StaffMessageStyle.THEME_GOLD),
+                        Component.text("Current state: " + summary.state(), StaffMessageStyle.THEME_MUTED)
                 )
         ));
         inventory.setItem(configuration.slot("review-action"), item(
                 actionMaterial(state.action(), configuration),
                 actionName(state.action(), configuration),
-                List.of(Component.text(actionDescription(state.action(), configuration), NamedTextColor.GRAY))
+                List.of(Component.text(actionDescription(state.action(), configuration), StaffMessageStyle.THEME_MUTED))
         ));
         inventory.setItem(configuration.slot("review-note"), item(
                 configuration.material("private-note"),
@@ -296,8 +323,8 @@ final class ReportGuiRenderer {
                 configuration.material("confirm"),
                 configuration.message("confirm-action"),
                 List.of(
-                        Component.text(configuration.message("confirm-revision"), NamedTextColor.YELLOW),
-                        Component.text(configuration.message("stale-rejected"), NamedTextColor.GRAY)
+                        Component.text(configuration.message("confirm-revision"), StaffMessageStyle.THEME_GOLD),
+                        Component.text(configuration.message("stale-rejected"), StaffMessageStyle.THEME_MUTED)
                 )
         ));
         inventory.setItem(configuration.slot(CLOSE_KEY), item(
@@ -316,12 +343,13 @@ final class ReportGuiRenderer {
         List<Component> lore = new ArrayList<>();
         lore.add(Component.text(
                 configuration.message("snapshot-count").replace("{count}", Integer.toString(snapshots.size())),
-                NamedTextColor.GRAY
+                StaffMessageStyle.THEME_MUTED
         ));
         if (snapshots.isEmpty()) {
-            lore.add(Component.text(configuration.message("snapshot-none"), NamedTextColor.DARK_GRAY));
+            lore.add(Component.text(configuration.message("snapshot-none"), StaffMessageStyle.THEME_MUTED));
         } else {
-            lore.add(Component.text(configuration.message("snapshot-protected"), NamedTextColor.YELLOW));
+            lore.add(Component.text(configuration.message("snapshot-protected"), StaffMessageStyle.THEME_MUTED));
+            lore.add(Component.text("Click to inspect evidence (permission required)", StaffMessageStyle.THEME_GOLD));
         }
         return item(material, name, lore);
     }
@@ -355,7 +383,7 @@ final class ReportGuiRenderer {
                 name,
                 List.of(Component.text(
                         configuration.message(queue == active ? "current-queue" : "click-open"),
-                        NamedTextColor.GRAY
+                        StaffMessageStyle.THEME_MUTED
                 ))
         );
     }
@@ -384,6 +412,22 @@ final class ReportGuiRenderer {
 
     private static String shortId(UUID id) {
         return id.toString().substring(0, 8);
+    }
+
+    // Render on the viewer's scheduler. Never replace a missing player name with a UUID.
+    // Report IDs remain available elsewhere for precise staff audit/actions.
+    private static String displayName(UUID id) {
+        Player online = Bukkit.getPlayer(id);
+        if (online != null) {
+            return humanName(id, online.getName());
+        }
+        OfflinePlayer cached = Bukkit.getOfflinePlayer(id);
+        return humanName(id, cached.getName());
+    }
+
+    static String humanName(UUID id, String cachedName) {
+        return cachedName != null && cachedName.matches("\\*?[A-Za-z0-9_]{1,32}")
+                ? cachedName : "Unknown player";
     }
 
     private static String queueKey(ReportQueue queue) {
@@ -433,7 +477,7 @@ final class ReportGuiRenderer {
         for (int start = 0; start < compact.length() && lines.size() < 10; start += 48) {
             lines.add(Component.text(
                     compact.substring(start, Math.min(compact.length(), start + 48)),
-                    NamedTextColor.GRAY
+                    StaffMessageStyle.THEME_MUTED
             ));
         }
         return List.copyOf(lines);
@@ -442,7 +486,7 @@ final class ReportGuiRenderer {
     private static ItemStack item(Material material, String name, List<Component> lore) {
         ItemStack item = ItemStack.of(material);
         ItemMeta meta = item.getItemMeta();
-        meta.displayName(Component.text(name, NamedTextColor.WHITE));
+        meta.displayName(Component.text(name, StaffMessageStyle.THEME_CREAM));
         meta.lore(lore);
         item.setItemMeta(meta);
         return item;

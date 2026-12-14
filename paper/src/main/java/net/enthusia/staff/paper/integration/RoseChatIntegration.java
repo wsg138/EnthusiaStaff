@@ -2,6 +2,7 @@ package net.enthusia.staff.paper.integration;
 
 import dev.rosewood.rosechat.api.staff.BridgeRegistration;
 import dev.rosewood.rosechat.api.staff.BroadcastContext;
+import dev.rosewood.rosechat.api.staff.ChannelClassification;
 import dev.rosewood.rosechat.api.staff.ChannelRecipientContext;
 import dev.rosewood.rosechat.api.staff.MessageSurface;
 import dev.rosewood.rosechat.api.staff.ModerationDecision;
@@ -18,6 +19,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.logging.Level;
@@ -39,6 +42,7 @@ public final class RoseChatIntegration implements AutoCloseable {
 
     private final RoseChatStaffService service;
     private final BridgeRegistration registration;
+    private final RoseChatPresenceRenderer presenceRenderer;
     private final RoseChatAutomatedModerationProvider automatedModeration;
 
     private RoseChatIntegration(
@@ -55,6 +59,7 @@ public final class RoseChatIntegration implements AutoCloseable {
     ) {
         this.service = Objects.requireNonNull(service, "service");
         this.registration = Objects.requireNonNull(registration, "registration");
+        this.presenceRenderer = new RoseChatPresenceRenderer(registration);
         this.automatedModeration = automatedModeration;
     }
 
@@ -280,6 +285,26 @@ public final class RoseChatIntegration implements AutoCloseable {
         return registration.isActive();
     }
 
+    static ModerationDecision discordMuteDecision(
+            StaffChannelConfiguration channels, TransmissionContext context,
+            MuteEnforcementListener.CachedMuteStatus status
+    ) {
+        return switch (status) {
+            case CLEAR -> ModerationDecision.allow();
+            case MUTED -> ModerationDecision.block("You are muted.");
+            case PUBLIC_MUTED -> isPublicTransmission(channels, context)
+                    ? ModerationDecision.block("You are muted from public chat.") : ModerationDecision.allow();
+            case UNVERIFIED -> ModerationDecision.block(
+                    "Your moderation status is still being verified. Please try again shortly.");
+        };
+    }
+
+    private static boolean isPublicTransmission(StaffChannelConfiguration channels, TransmissionContext context) {
+        return context.surface() != MessageSurface.PRIVATE_MESSAGE
+                && !context.destinationId().equalsIgnoreCase(channels.staffChannelId())
+                && !channels.privateChannelIds().contains(context.destinationId().toLowerCase(Locale.ROOT));
+    }
+
     static boolean shouldRenderLifecyclePresence(
             Predicate<UUID> presenceStateReady,
             StaffVisibilityService visibility,
@@ -298,10 +323,7 @@ public final class RoseChatIntegration implements AutoCloseable {
     public boolean renderPresenceTransition(UUID subjectId, UUID viewerId, boolean vanished) {
         Objects.requireNonNull(subjectId, "subjectId");
         Objects.requireNonNull(viewerId, "viewerId");
-        if (!registration.isActive()) {
-            return false;
-        }
-        return registration.renderPresence(new PresenceContext(
+        return presenceRenderer.render(new PresenceContext(
                 subjectId,
                 viewerId,
                 vanished ? PresenceType.QUIT : PresenceType.JOIN
@@ -340,6 +362,19 @@ public final class RoseChatIntegration implements AutoCloseable {
         private static Discovery unavailable(String issue) {
             return new Discovery(Optional.empty(), issue);
         }
+    }
+
+    // RoseChat authorizes channel membership before this final visibility filter.
+    // Selecting public or staff chat is an explicit broadcast through RoseChat.
+    static boolean canReceiveChannelMessage(StaffVisibilityService visibility, ChannelRecipientContext context) {
+        Objects.requireNonNull(visibility, "visibility");
+        Objects.requireNonNull(context, "context");
+        if (context.classification() != ChannelClassification.PRIVATE) {
+            return true;
+        }
+        return context.senderId()
+                .map(senderId -> visibility.canSee(context.recipientId(), senderId))
+                .orElse(true);
     }
 
     private static final class StaffBridge implements RoseChatModerationBridge {
@@ -383,25 +418,34 @@ public final class RoseChatIntegration implements AutoCloseable {
             }
             return switch (enforcement.cachedStatus(context.senderId())) {
                 case CLEAR -> ModerationDecision.allow();
-                case PUBLIC_MUTED -> isPublicTransmission(context)
+                case PUBLIC_MUTED -> isPublicTransmission(channels, context)
                         ? ModerationDecision.block("You are muted from public chat.")
                         : ModerationDecision.allow();
                 case MUTED -> ModerationDecision.block("You are muted.");
-                case UNVERIFIED -> ModerationDecision.block(
-                        "Your moderation status is still being verified. Please try again shortly."
-                );
+                case UNVERIFIED -> unverifiedDecision(context);
             };
         }
 
-        private boolean isPublicTransmission(TransmissionContext context) {
-            if (context.surface() == MessageSurface.PRIVATE_MESSAGE) {
-                return false;
+        @Override
+        public CompletionStage<ModerationDecision> enforceDiscordMute(TransmissionContext context) {
+            if (mode.get() != OperationalMode.ACTIVE) {
+                return CompletableFuture.completedFuture(ModerationDecision.allow());
             }
-            String destination = context.destinationId();
-            if (destination.equalsIgnoreCase(channels.staffChannelId())) {
-                return false;
+            MuteEnforcementListener enforcement = mutes.get();
+            if (enforcement == null) {
+                return CompletableFuture.completedFuture(muteDecision(
+                        context, MuteEnforcementListener.CachedMuteStatus.UNVERIFIED));
             }
-            return !channels.privateChannelIds().contains(destination.toLowerCase(Locale.ROOT));
+            return enforcement.verifyDiscordStatus(context.senderId())
+                    .thenApply(status -> muteDecision(context, status));
+        }
+
+        private ModerationDecision muteDecision(
+                TransmissionContext context, MuteEnforcementListener.CachedMuteStatus status
+        ) {
+            return status == MuteEnforcementListener.CachedMuteStatus.UNVERIFIED
+                    ? unverifiedDecision(context)
+                    : discordMuteDecision(channels, context, status);
         }
 
         @Override
@@ -435,9 +479,7 @@ public final class RoseChatIntegration implements AutoCloseable {
 
         @Override
         public boolean canReceiveChannelMessage(ChannelRecipientContext context) {
-            return context.senderId()
-                    .map(senderId -> visibility.canSee(context.recipientId(), senderId))
-                    .orElse(true);
+            return RoseChatIntegration.canReceiveChannelMessage(visibility, context);
         }
 
         @Override

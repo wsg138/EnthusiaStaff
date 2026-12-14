@@ -16,7 +16,7 @@ enum StaffToolDefinition {
             false,
             false,
             CooldownClass.RANDOM,
-            "Right-click to teleport to a random online player."
+            "Right-click to patrol a player, preferring someone you have not visited recently."
     ),
     PLAYER_INSPECTOR(
             "player-inspector",
@@ -71,7 +71,7 @@ enum StaffToolDefinition {
             true,
             false,
             CooldownClass.TARGET,
-            "Right-click a player to follow them in spectator mode."
+            "Right-click a player to follow them. Right-click air to stop."
     ),
     VANISH(
             "vanish",
@@ -104,7 +104,7 @@ enum StaffToolDefinition {
             false,
             false,
             CooldownClass.MENU,
-            "Right-click to open the staff tools menu."
+            "Right-click to open tools; sneak + right-click to launch forward."
     );
 
     enum CooldownClass {

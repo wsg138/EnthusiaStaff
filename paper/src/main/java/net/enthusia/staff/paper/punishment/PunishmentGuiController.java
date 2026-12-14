@@ -2,6 +2,7 @@ package net.enthusia.staff.paper.punishment;
 
 import io.papermc.paper.event.player.AsyncChatEvent;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.EnumSet;
@@ -34,6 +35,7 @@ import net.enthusia.staff.domain.escalation.ReasonPolicy;
 import net.enthusia.staff.domain.history.HistoryQueryOptions;
 import net.enthusia.staff.domain.history.ModerationHistoryPage;
 import net.enthusia.staff.domain.player.PlayerIdentity;
+import net.enthusia.staff.domain.player.PlayerNames;
 import net.enthusia.staff.domain.ports.CaseReviewStore;
 import net.enthusia.staff.domain.ports.ModerationHistoryStore;
 import net.enthusia.staff.domain.ports.PlayerDirectory;
@@ -54,12 +56,14 @@ import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.bukkit.entity.Player;
+import org.bukkit.event.Cancellable;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCloseEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.player.AsyncPlayerChatEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.InventoryHolder;
@@ -91,6 +95,7 @@ public final class PunishmentGuiController implements Listener {
     private final Set<UUID> suppressedClosures = ConcurrentHashMap.newKeySet();
     private final Set<UUID> confirmations = ConcurrentHashMap.newKeySet();
     private final Map<UUID, NoteCapture> noteCaptures = new ConcurrentHashMap<>();
+    private final Map<UUID, SearchCapture> searchCaptures = new ConcurrentHashMap<>();
 
     public PunishmentGuiController(Dependencies dependencies) {
         this(
@@ -130,6 +135,11 @@ public final class PunishmentGuiController implements Listener {
     }
 
     public void open(Player viewer, String targetQuery, String commandName) {
+        open(viewer, targetQuery, commandName, null);
+    }
+
+    private void open(Player viewer, String targetQuery, String commandName,
+            PunishmentTargetPickerHolder.Target pickerTarget) {
         Actor actor = authorizedActor(viewer);
         if (actor == null) {
             return;
@@ -142,7 +152,7 @@ public final class PunishmentGuiController implements Listener {
             PunishmentGuiOverview overview = loadOverview(target.playerId());
             openState(viewer, new PunishmentGuiState.Categories(
                     viewer.getUniqueId(),
-                    target,
+                    pickerTarget == null ? target : pickerTarget.withFallbackName(target),
                     normalizedCommand,
                     overview,
                     0
@@ -254,6 +264,10 @@ public final class PunishmentGuiController implements Listener {
             reasonClick(viewer, actor, reasons, slot);
             return;
         }
+        if (state instanceof PunishmentGuiState.Search search) {
+            searchClick(viewer, actor, search, slot);
+            return;
+        }
         if (state instanceof PunishmentGuiState.Review review) {
             reviewClick(viewer, actor, review, slot);
             return;
@@ -291,15 +305,34 @@ public final class PunishmentGuiController implements Listener {
         }
     }
 
-    @EventHandler(priority = EventPriority.HIGHEST)
+    @EventHandler(priority = EventPriority.LOWEST, ignoreCancelled = true)
     public void onChat(AsyncChatEvent event) {
-        Player viewer = event.getPlayer();
+        captureChatInput(event.getPlayer(), event,
+                () -> PlainTextComponentSerializer.plainText().serialize(event.originalMessage()),
+                () -> event.message(Component.empty()));
+    }
+
+    @SuppressWarnings("deprecation")
+    @EventHandler(priority = EventPriority.LOWEST)
+    public void onLegacyChat(AsyncPlayerChatEvent event) {
+        captureChatInput(event.getPlayer(), event, event::getMessage, () -> event.setMessage(""));
+    }
+
+    private void captureChatInput(Player viewer, Cancellable event, Supplier<String> text, Runnable redact) {
         NoteCapture capture = noteCaptures.remove(viewer.getUniqueId());
         if (capture == null) {
+            SearchCapture search = searchCaptures.remove(viewer.getUniqueId());
+            if (search != null) {
+                event.setCancelled(true);
+                String query = text.get();
+                redact.run();
+                onEntity(viewer, () -> finishSearch(viewer, search, query));
+            }
             return;
         }
         event.setCancelled(true);
-        String note = PlainTextComponentSerializer.plainText().serialize(event.message()).trim();
+        String note = text.get().trim();
+        redact.run();
         onEntity(viewer, () -> {
             if (note.equalsIgnoreCase("cancel")) {
                 openState(viewer, capture.review());
@@ -323,6 +356,7 @@ public final class PunishmentGuiController implements Listener {
     public void onQuit(PlayerQuitEvent event) {
         UUID viewerId = event.getPlayer().getUniqueId();
         noteCaptures.remove(viewerId);
+        searchCaptures.remove(viewerId);
         suppressedClosures.remove(viewerId);
         confirmations.remove(viewerId);
     }
@@ -335,10 +369,11 @@ public final class PunishmentGuiController implements Listener {
             return;
         }
         int index = targetPickerIndex(picker, slot);
-        if (index < 0 || index >= picker.targetIds().size()) {
+        if (index < 0 || index >= picker.targets().size()) {
             return;
         }
-        open(viewer, picker.targetIds().get(index).toString(), picker.commandName());
+        var target = picker.targets().get(index);
+        open(viewer, target.playerId().toString(), picker.commandName(), target);
     }
 
     private boolean targetPickerAuthorized(Player viewer, PunishmentTargetPickerHolder picker) {
@@ -398,6 +433,10 @@ public final class PunishmentGuiController implements Listener {
             viewer.closeInventory();
             return;
         }
+        if (slot == PunishmentGuiRenderer.SEARCH_SLOT) {
+            startSearch(viewer, state);
+            return;
+        }
         int index = PunishmentGuiRenderer.categoryIndex(slot, categories.size());
         if (index >= 0 && index < categories.size()) {
             openState(viewer, new PunishmentGuiState.Reasons(
@@ -431,6 +470,10 @@ public final class PunishmentGuiController implements Listener {
         if (openHistoryFromControl(viewer, state, slot)) {
             return true;
         }
+        if (slot == PunishmentGuiRenderer.SEARCH_SLOT) {
+            startSearch(viewer, state);
+            return true;
+        }
         if (slot == PunishmentGuiRenderer.PREVIOUS_SLOT && state.page() > 0) {
             openReasonPage(viewer, state, state.page() - 1);
             return true;
@@ -460,6 +503,109 @@ public final class PunishmentGuiController implements Listener {
                 state.categoryId(),
                 page
         ));
+    }
+
+    private void searchClick(Player viewer, Actor actor, PunishmentGuiState.Search state, int slot) {
+        List<ReasonPolicy> results = catalog.search(actor, state.commandName(), state.query());
+        if (openHistoryFromControl(viewer, state, slot)
+                || handleSearchNavigation(viewer, state, slot, results.size())) {
+            return;
+        }
+        int index = contentIndex(state.page(), slot);
+        if (index >= 0 && index < results.size()) {
+            prepare(viewer, actor, state, results.get(index));
+        }
+    }
+
+    private boolean handleSearchNavigation(Player viewer, PunishmentGuiState.Search state,
+                                           int slot, int resultCount) {
+        if (slot == PunishmentGuiRenderer.SEARCH_SLOT) {
+            startSearch(viewer, state);
+            return true;
+        }
+        if (slot == PunishmentGuiRenderer.CLOSE_SLOT) {
+            viewer.closeInventory();
+            return true;
+        }
+        if (slot == PunishmentGuiRenderer.BACK_SLOT) {
+            openState(viewer, categoriesState(state));
+            return true;
+        }
+        return navigateSearchPages(viewer, state, slot, resultCount);
+    }
+
+    private boolean navigateSearchPages(Player viewer, PunishmentGuiState.Search state,
+                                        int slot, int resultCount) {
+        if (slot == PunishmentGuiRenderer.PREVIOUS_SLOT) {
+            if (state.page() > 0) {
+                openSearchPage(viewer, state, state.page() - 1);
+            }
+            return true;
+        }
+        if (slot == PunishmentGuiRenderer.NEXT_SLOT) {
+            if ((state.page() + 1) * PunishmentGuiRenderer.CONTENT_SIZE < resultCount) {
+                openSearchPage(viewer, state, state.page() + 1);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private void openSearchPage(Player viewer, PunishmentGuiState.Search state, int page) {
+        openState(viewer, new PunishmentGuiState.Search(state.viewerId(), state.target(),
+                state.commandName(), state.overview(), state.query(), page));
+    }
+
+    private void startSearch(Player viewer, PunishmentGuiState state) {
+        SearchCapture capture = new SearchCapture(state, clock.instant());
+        noteCaptures.remove(viewer.getUniqueId());
+        searchCaptures.put(viewer.getUniqueId(), capture);
+        viewer.getScheduler().runDelayed(plugin, task -> {
+            if (searchCaptures.remove(viewer.getUniqueId(), capture)) {
+                viewer.sendMessage(StaffMessageStyle.style(Component.text(
+                        "Punishment search timed out. Open the GUI and click Search to try again."
+                )));
+            }
+        }, null, 20L * 60L);
+        suppressedClosures.add(viewer.getUniqueId());
+        viewer.closeInventory();
+        viewer.sendMessage(StaffMessageStyle.style(Component.text(
+                "Search punishment reasons: type 2–64 characters, or cancel. Your message will not be broadcast."
+        )));
+    }
+
+    private void finishSearch(Player viewer, SearchCapture capture, String text) {
+        if (!capture.origin().viewerId().equals(viewer.getUniqueId())) {
+            return;
+        }
+        PunishmentGuiState origin = capture.origin();
+        if (clock.instant().isAfter(capture.startedAt().plus(Duration.ofSeconds(60)))) {
+            message(viewer, "Reason search expired; please try again.");
+            openState(viewer, origin);
+            return;
+        }
+        String normalized = text.strip().replaceAll("\\s+", " ");
+        if (normalized.equalsIgnoreCase("cancel")) {
+            openState(viewer, origin);
+            return;
+        }
+        if (!validSearchText(normalized)) {
+            message(viewer, "Enter 2–64 search characters, or click Search to try again.");
+            openState(viewer, origin);
+            return;
+        }
+        Actor actor = authorizedActor(viewer);
+        if (actor == null || !targetAllowed(viewer, actor, origin.target().playerId())) {
+            return;
+        }
+        openState(viewer, new PunishmentGuiState.Search(origin.viewerId(),
+                origin.target(), origin.commandName(), origin.overview(), normalized, 0));
+    }
+
+    private static boolean validSearchText(String normalized) {
+        int length = normalized.codePointCount(0, normalized.length());
+        return length >= 2 && length <= 64
+                && normalized.codePoints().noneMatch(Character::isISOControl);
     }
 
     private void reviewClick(Player viewer, Actor actor, PunishmentGuiState.Review state, int slot) {
@@ -606,7 +752,7 @@ public final class PunishmentGuiController implements Listener {
     private void prepare(
             Player viewer,
             Actor actor,
-            PunishmentGuiState.Reasons state,
+            PunishmentGuiState state,
             ReasonPolicy policy
     ) {
         submit(viewer, () -> {
@@ -687,7 +833,7 @@ public final class PunishmentGuiController implements Listener {
             PunishmentDraftEvaluation evaluation
     ) {
         if (evaluation instanceof PunishmentDraftEvaluation.Rejected rejected) {
-            message(viewer, rejected.code() + ": " + rejected.message());
+            message(viewer, rejected.message());
             return;
         }
         PunishmentDraftEvaluation.Prepared prepared = (PunishmentDraftEvaluation.Prepared) evaluation;
@@ -786,14 +932,20 @@ public final class PunishmentGuiController implements Listener {
             PunishmentDraftConfirmation result
     ) {
         if (result instanceof PunishmentDraftConfirmation.Applied applied) {
-            finish(viewer, "Punishment committed as case " + applied.accepted().caseId()
-                    + (applied.accepted().replayed() ? " (idempotent replay)" : "") + '.');
+            finish(viewer, "Punishment saved | Case " + applied.accepted().caseId()
+                    + (applied.accepted().replayed() ? " (already processed)" : "") + '.');
+            if (!applied.accepted().replayed() && state.assessment().isPresent()) {
+                PunishmentAssessment assessment = state.assessment().orElseThrow();
+                PunishmentPublicAnnouncement.publish(plugin, state.draft().visibility(), false,
+                        PlayerNames.label(state.target()),
+                        assessment.sanctions(), assessment.policy().publicReason());
+            }
             return;
         }
         if (result instanceof PunishmentDraftConfirmation.Requested requested) {
-            finish(viewer, "Punishment request "
-                    + (requested.submitted().replayed() ? "replayed" : "submitted")
-                    + "; expires " + requested.submitted().request().expiresAt() + '.');
+            finish(viewer, "Approval request "
+                    + (requested.submitted().replayed() ? "already exists" : "submitted")
+                    + ". No punishment has been applied yet.");
             return;
         }
         handleRejected(viewer, actor, state, (PunishmentDraftConfirmation.Rejected) result);
@@ -817,7 +969,7 @@ public final class PunishmentGuiController implements Listener {
             );
             return;
         }
-        message(viewer, rejected.code() + ": " + rejected.message());
+        message(viewer, rejected.message());
     }
 
     private PunishmentGuiOverview loadOverview(UUID targetId) {
@@ -994,6 +1146,7 @@ public final class PunishmentGuiController implements Listener {
 
     private void openState(Player viewer, PunishmentGuiState state) {
         onEntity(viewer, () -> {
+            searchCaptures.remove(viewer.getUniqueId());
             Actor actor = authorizedActor(viewer);
             if (actor == null) {
                 return;
@@ -1105,7 +1258,7 @@ public final class PunishmentGuiController implements Listener {
     }
 
     private static String targetName(PlayerIdentity target) {
-        return target.currentUsername().orElse(target.playerId().toString());
+        return PlayerNames.label(target);
     }
 
     public record Dependencies(
@@ -1137,6 +1290,14 @@ public final class PunishmentGuiController implements Listener {
             reports = java.util.Objects.requireNonNull(reports, "reports");
             settings = java.util.Objects.requireNonNull(settings, "settings");
             workers = java.util.Objects.requireNonNull(workers, "workers");
+        }
+    }
+
+    private record SearchCapture(PunishmentGuiState origin, Instant startedAt) {
+        private SearchCapture {
+            if (origin == null || startedAt == null) {
+                throw new IllegalArgumentException("Search origin and time must be provided");
+            }
         }
     }
 

@@ -7,12 +7,12 @@ import net.enthusia.staff.paper.presentation.StaffMessageBlockStyle;
 import net.kyori.adventure.text.Component;
 import org.bukkit.command.CommandSender;
 import org.bukkit.entity.Player;
-import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.plugin.Plugin;
 
 final class CommandResponseDispatcher {
-    private final JavaPlugin plugin;
+    private final Plugin plugin;
 
-    CommandResponseDispatcher(JavaPlugin plugin) {
+    CommandResponseDispatcher(Plugin plugin) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
     }
 
@@ -22,12 +22,24 @@ final class CommandResponseDispatcher {
 
     void send(CommandSender sender, List<Component> messages) {
         List<Component> immutable = StaffMessageBlockStyle.style(List.copyOf(messages));
-        Runnable delivery = () -> immutable.forEach(sender::sendMessage);
+        execute(sender, () -> immutable.forEach(sender::sendMessage));
+    }
+
+    private static void deliverIfOnline(Player player, Runnable delivery) {
+        if (player.isOnline()) {
+            delivery.run();
+        }
+    }
+
+    /** Execute permission-sensitive messages on the recipient's owning scheduler. */
+    void execute(CommandSender sender, Runnable delivery) {
+        Objects.requireNonNull(sender, "sender");
+        Objects.requireNonNull(delivery, "delivery");
         try {
             if (sender instanceof Player player) {
                 boolean scheduled = player.getScheduler().execute(
                         plugin,
-                        delivery,
+                        () -> deliverIfOnline(player, delivery),
                         () -> plugin.getLogger().fine(
                                 "Command response was discarded because the sender disconnected"
                         ),

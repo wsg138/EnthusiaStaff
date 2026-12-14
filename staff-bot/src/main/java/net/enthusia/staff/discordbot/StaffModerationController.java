@@ -1,5 +1,6 @@
 package net.enthusia.staff.discordbot;
 
+import net.enthusia.staff.domain.player.PlayerNames;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -227,7 +228,7 @@ final class StaffModerationController {
         List<Choice> choices = ambiguous.matches().stream()
                 .map(identity -> new Choice(
                         shorten(
-                                identity.currentUsername().orElse(identity.playerId().toString()),
+                                PlayerNames.label(identity),
                                 AMBIGUOUS_LABEL_LIMIT
                         ),
                         identity.playerId().toString()
@@ -260,7 +261,10 @@ final class StaffModerationController {
             case LINKED -> linked(invokerId, invokerName, target, decoded.target());
             case NOTES -> notes(invokerId, invokerName, target, decoded.target());
             case CASES -> cases(invokerId, invokerName, target, decoded.target());
-            case SELECT_MINECRAFT, CASE -> throw new IllegalStateException("component action already handled");
+            case SELECT_MINECRAFT, CASE, REVIEW_APPROVE, REVIEW_DENY, REVIEW_DENY_SUBMIT,
+                    REPORT_CLAIM, REPORT_CLOSE, REPORT_NO_VIOLATION,
+                    REPORT_CLOSE_SUBMIT, REPORT_NO_VIOLATION_SUBMIT ->
+                    throw new IllegalStateException("component action handled by separate surface");
         };
     }
 
@@ -282,7 +286,10 @@ final class StaffModerationController {
             case PROFILE, LINKED -> DiscordModerationOperation.VIEW_LINKED_ACCOUNTS;
             case NOTES -> DiscordModerationOperation.VIEW_NOTES;
             case HISTORY, HISTORY_DISCORD, HISTORY_MINECRAFT, CASES -> DiscordModerationOperation.VIEW_HISTORY;
-            case SELECT_MINECRAFT, CASE -> throw new IllegalArgumentException("component action must be handled first");
+            case SELECT_MINECRAFT, CASE, REVIEW_APPROVE, REVIEW_DENY, REVIEW_DENY_SUBMIT,
+                    REPORT_CLAIM, REPORT_CLOSE, REPORT_NO_VIOLATION,
+                    REPORT_CLOSE_SUBMIT, REPORT_NO_VIOLATION_SUBMIT ->
+                    throw new IllegalArgumentException("component action must be handled first");
         };
     }
 
@@ -290,7 +297,7 @@ final class StaffModerationController {
         return switch (type) {
             case DISCORD -> ModerationPlatform.DISCORD;
             case MINECRAFT -> ModerationPlatform.MINECRAFT;
-            case CASE, NONE -> throw new IllegalArgumentException("component target cannot open a moderation profile");
+            case CASE, REQUEST, REPORT, NONE -> throw new IllegalArgumentException("component target cannot open a moderation profile");
         };
     }
 
@@ -363,9 +370,12 @@ final class StaffModerationController {
             StaffModerationReadService.Target target,
             SignedComponentCodec.TargetRef targetRef
     ) {
-        authorize(invokerId, invokerName, target, DiscordModerationOperation.VIEW_NOTES);
+        Actor actor = authorize(invokerId, invokerName, target, DiscordModerationOperation.VIEW_NOTES);
         StaffModerationReadService.Snapshot snapshot = reads.snapshot(target);
-        return Response.text(StaffModerationTextRenderer.notes(snapshot), historyNavigation(invokerId, targetRef));
+        return Response.text(
+                StaffModerationTextRenderer.notes(snapshot, reads.investigationNotes(target, actor.rank())),
+                historyNavigation(invokerId, targetRef)
+        );
     }
 
     private Response cases(
@@ -380,17 +390,13 @@ final class StaffModerationController {
     }
 
     private Response caseView(long invokerId, String invokerName, CaseId caseId) {
-        Actor actor = requireInvoker(
-                invokerId,
-                invokerName,
-                DiscordModerationOperation.VIEW_HISTORY,
-                ModerationPlatform.MINECRAFT
-        );
+        Actor actor = actors.invoker(discord(invokerId), invokerName);
         CaseReview review = reads.caseReview(caseId).orElse(null);
         if (review == null) {
+            authorization.require(actor, Optional.empty(), DiscordModerationOperation.VIEW_HISTORY, ModerationPlatform.MINECRAFT);
             return Response.text("No case exists with that ID.", List.of());
         }
-        StaffModerationReadService.Target target = reads.minecraftTarget(review.targetId());
+        StaffModerationReadService.Target target = reads.caseTarget(review);
         require(actor, actors.targetStaff(target), DiscordModerationOperation.VIEW_HISTORY, target);
         return Response.text(StaffModerationTextRenderer.caseView(caseId, review), List.of());
     }
@@ -436,7 +442,7 @@ final class StaffModerationController {
         return switch (targetRef.type()) {
             case DISCORD -> reads.discordTarget(discord(targetRef.discordId()));
             case MINECRAFT -> reads.minecraftTarget(targetRef.minecraftId());
-            case CASE, NONE -> throw new IllegalArgumentException("component target cannot open a moderation profile");
+            case CASE, REQUEST, REPORT, NONE -> throw new IllegalArgumentException("component target cannot open a moderation profile");
         };
     }
 

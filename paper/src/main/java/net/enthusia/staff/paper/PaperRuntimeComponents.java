@@ -4,6 +4,7 @@ import java.time.Clock;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import javax.sql.DataSource;
@@ -40,6 +41,7 @@ import net.enthusia.staff.paper.staff.StaffCombatProtectionListener;
 import net.enthusia.staff.paper.staff.StaffDoubleCrouchListener;
 import net.enthusia.staff.paper.staff.StaffModeManager;
 import net.enthusia.staff.paper.staff.StaffModeWorldInteractionListener;
+import net.enthusia.staff.paper.staff.StaffModeArmadilloProtection;
 import net.enthusia.staff.paper.staff.StaffStatePresentation;
 import net.enthusia.staff.paper.staff.StaffToolDispatcher;
 import net.enthusia.staff.paper.staff.StaffToolTransferListener;
@@ -74,7 +76,8 @@ record PaperRuntimeComponents(
         InventoryOperationContext inventoryContext,
         InventoryCoordinator inventory,
         StaffTransferSnapshotCoordinator transferSnapshots,
-        StaffActionLogger staffActionLogger
+        StaffActionLogger staffActionLogger,
+        StaffModeArmadilloProtection armadilloProtection
 ) {
     static PaperRuntimeComponents create(Dependencies dependencies) {
         ReportEvidenceMaintenance evidence = new ReportEvidenceMaintenance(
@@ -123,7 +126,7 @@ record PaperRuntimeComponents(
                 vanish
         );
         StaffStatePresentation statePresentation = new StaffStatePresentation(
-                dependencies.environment().plugin(), staffMode, vanish
+                dependencies.environment().plugin(), staffMode, vanish, dependencies.environment().serverId()
         );
         registerListener(dependencies.environment().plugin(), statePresentation);
         statePresentation.start();
@@ -165,7 +168,8 @@ record PaperRuntimeComponents(
                 inventoryContext,
                 inventory,
                 transferSnapshots,
-                staffActionLogger
+                staffActionLogger,
+                StaffModeArmadilloProtection.install(dependencies.environment().plugin(), staffMode)
         );
     }
 
@@ -316,8 +320,8 @@ record PaperRuntimeComponents(
 
     /**
      * Builds and wires the staff-action audit pipeline (overnight permission model):
-     * per-server JSON-lines file log, Discord-bot outbox file, best-effort {@code discord_outbox}
-     * insert, plus the vanished/on-duty command+teleport+gamemode audit listener.
+     * per-server JSON-lines audit/journal files and an asynchronously reconciled
+     * {@code discord_outbox}, plus vanished/on-duty command, teleport and gamemode logging.
      */
     private static StaffActionLogger createStaffActionLogger(
             Dependencies dependencies,
@@ -336,6 +340,15 @@ record PaperRuntimeComponents(
         staffMode.setActionLogger(logger);
         staffMode.setVanishedLookup(vanish::isVanished);
         registerListener(plugin, new StaffActionAuditListener(logger, staffMode, vanish));
+        // Recovery is bounded and runs off-thread. Paper cancels plugin-owned
+        // scheduler tasks on disable; the replay database key is stable across restarts.
+        try {
+            plugin.getServer().getAsyncScheduler().runAtFixedRate(
+                    plugin, ignored -> logger.recoverOutboxOnce(), 15L, 15L, TimeUnit.SECONDS);
+        } catch (RuntimeException exception) {
+            plugin.getLogger().log(Level.WARNING,
+                    "Staff-action Discord recovery scheduling failed; local journal retained", exception);
+        }
         return logger;
     }
 
@@ -447,6 +460,13 @@ record PaperRuntimeComponents(
         );
         fakeBaseCommand.setExecutor(fakeBaseHandler);
         fakeBaseCommand.setTabCompleter(fakeBaseHandler);
+        java.util.Objects.requireNonNull(plugin.getCommand("staffprobe"), "staffprobe command is missing from plugin.yml")
+                .setExecutor((sender, commandSpec, label, args) -> {
+                    if (sender instanceof org.bukkit.entity.Player staff && args.length == 1) {
+                        fakeBases.visitFromAlert(staff, args[0]);
+                    }
+                    return true;
+                });
         return manager;
     }
 
@@ -475,6 +495,8 @@ record PaperRuntimeComponents(
         );
         command.setExecutor(dispatcher);
         command.setTabCompleter(dispatcher);
+        java.util.Objects.requireNonNull(plugin.getCommand("follow"), "follow command is missing from plugin.yml")
+                .setExecutor(dispatcher);
         return dispatcher;
     }
 

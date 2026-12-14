@@ -40,7 +40,7 @@ staff-tools:
     # Successful recent targets per staff actor, 0 disables preference; range 0..1000.
     recent-targets: 20
     # Optional heuristic using local observed movement/actions, not an external AFK verdict.
-    skip-idle: false
+    skip-idle: true
     idle-seconds: 300
     disabled-servers: []
     disabled-worlds: []
@@ -57,10 +57,10 @@ staff-tools:
     no-fall:
       vertical: 0.70
   cooldowns:
-    random-teleport-millis: 2000
-    target-tool-millis: 750
-    toggle-tool-millis: 500
-    menu-millis: 500
+    random-teleport-millis: 250
+    target-tool-millis: 100
+    toggle-tool-millis: 100
+    menu-millis: 100
 
 # Restart-only investigation settings; all new permissions require explicit grants.
 investigation:
@@ -78,6 +78,11 @@ history:
   # Any valid IANA timezone is accepted, such as UTC or America/Chicago.
   timezone: UTC
 
+# Reloadable Staff Mode requirements for in-game moderation.
+moderation-duty:
+  require-staff-mode-for-punishments: true
+  require-staff-mode-for-report-changes: true
+
 # Reloadable validation settings for sanction lifecycle changes.
 sanction-actions:
   minimum-reason-length: 3
@@ -87,6 +92,11 @@ sanction-actions:
 
 # This section is reloadable. Unknown keys inside this section are rejected.
 # The subsystem remains disabled unless explicitly enabled.
+# Offline Discord punishment approvals require current two-way code-based identity
+# verification plus a separate LuckPerms permission. Default disabled until staged.
+punishment-request-discord-offline:
+  enabled: false
+
 punishment-request-alerts:
   enabled: false
 

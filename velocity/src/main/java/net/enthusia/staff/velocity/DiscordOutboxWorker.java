@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import net.enthusia.staff.domain.discord.DiscordFailureOutcome;
 import net.enthusia.staff.domain.discord.DiscordOutboxMessage;
 import net.enthusia.staff.domain.ports.DiscordOutboxStore;
+import net.enthusia.staff.domain.ports.PlayerDirectory;
 import org.slf4j.Logger;
 
 final class DiscordOutboxWorker implements AutoCloseable {
@@ -52,7 +53,8 @@ final class DiscordOutboxWorker implements AutoCloseable {
             int maximumAttempts,
             int failureThreshold,
             Duration circuitDuration,
-            Duration requestTimeout
+            Duration requestTimeout,
+            PlayerDirectory players
     ) {
         this(
                 plugin,
@@ -66,7 +68,7 @@ final class DiscordOutboxWorker implements AutoCloseable {
                 failureThreshold,
                 circuitDuration,
                 requestTimeout,
-                new DiscordEventRenderer(),
+                new DiscordEventRenderer(players::find),
                 new DiscordWebhookTransport.Jdk(requestTimeout)
         );
     }
@@ -179,7 +181,8 @@ final class DiscordOutboxWorker implements AutoCloseable {
         } catch (IllegalArgumentException exception) {
             return DiscordWebhookTransport.Delivery.failed("PAYLOAD_REJECTED");
         }
-        return transport.send(route, content);
+        // A retry after a timeout may duplicate delivery; never repeat a staff-role ping.
+        return transport.send(route, content, message.attemptCount() == 0);
     }
 
     private static void validateDependencies(

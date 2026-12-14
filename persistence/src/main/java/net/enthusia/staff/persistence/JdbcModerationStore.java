@@ -20,6 +20,7 @@ import net.enthusia.staff.domain.application.PunishmentPlan;
 import net.enthusia.staff.domain.application.PunishmentResult;
 import net.enthusia.staff.domain.escalation.DecayEligibility;
 import net.enthusia.staff.domain.escalation.PriorOffense;
+import net.enthusia.staff.domain.moderation.ModerationSubjectId;
 import net.enthusia.staff.domain.ports.ModerationStore;
 import net.enthusia.staff.domain.sanction.SanctionSpec;
 
@@ -143,7 +144,9 @@ public final class JdbcModerationStore implements ModerationStore {
             return new PunishmentResult.Accepted(replay, true);
         }
         ensureTargetAndLock(connection, plan.targetId(), plan.issuedAt());
-        insertCase(connection, plan);
+        ModerationSubjectId subjectId = JdbcDiscordModerationPersistenceStore.ensureMinecraftSubjectId(
+                connection, plan.targetId(), plan.issuedAt());
+        insertCase(connection, plan, subjectId);
         try {
             insertStep(connection, plan);
             List<UUID> sanctionIds = insertSanctions(connection, plan);
@@ -176,27 +179,30 @@ public final class JdbcModerationStore implements ModerationStore {
         }
     }
 
-    private static void insertCase(Connection connection, PunishmentPlan plan) throws SQLException {
+    private static void insertCase(
+            Connection connection, PunishmentPlan plan, ModerationSubjectId subjectId
+    ) throws SQLException {
         String sql = """
-                INSERT INTO cases(case_id, idempotency_key, target_id, actor_id, actor_name, actor_rank,
+                INSERT INTO cases(case_id, idempotency_key, target_id, subject_id, actor_id, actor_name, actor_rank,
                     public_reason, exact_reason_id, sanction_family, internal_explanation,
                     configuration_version, visibility, issued_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """;
         try (PreparedStatement statement = connection.prepareStatement(sql)) {
             statement.setString(1, plan.caseId().value());
             statement.setString(2, plan.idempotencyKey().value());
             statement.setBytes(3, UuidBytes.toBytes(plan.targetId()));
-            statement.setBytes(4, UuidBytes.toBytes(plan.actor().id()));
-            statement.setString(5, plan.actor().displayName());
-            statement.setString(6, plan.actor().rank().name());
-            statement.setString(7, plan.publicReason());
-            statement.setString(8, plan.reasonId());
-            statement.setString(9, plan.family());
-            statement.setString(10, plan.internalExplanation());
-            statement.setString(11, plan.configurationVersion());
-            statement.setString(12, plan.visibility().name());
-            statement.setTimestamp(13, Timestamp.from(plan.issuedAt()));
+            statement.setBytes(4, UuidBytes.toBytes(subjectId.value()));
+            statement.setBytes(5, UuidBytes.toBytes(plan.actor().id()));
+            statement.setString(6, plan.actor().displayName());
+            statement.setString(7, plan.actor().rank().name());
+            statement.setString(8, plan.publicReason());
+            statement.setString(9, plan.reasonId());
+            statement.setString(10, plan.family());
+            statement.setString(11, plan.internalExplanation());
+            statement.setString(12, plan.configurationVersion());
+            statement.setString(13, plan.visibility().name());
+            statement.setTimestamp(14, Timestamp.from(plan.issuedAt()));
             statement.executeUpdate();
         }
     }
@@ -353,6 +359,13 @@ public final class JdbcModerationStore implements ModerationStore {
         payload.put("sanctionDetails", plan.sanctions().stream().map(JdbcModerationStore::describeSanction).toList());
         payload.put("sanctionIds", sanctionIds.stream().map(UUID::toString).toList());
         String serialized = json.writeValueAsString(payload);
+        // The Discord card additionally carries the player's current name and
+        // verified Discord link so the log channel shows who was punished; the
+        // network broadcast payload is unchanged.
+        Map<String, Object> discordPayload = new LinkedHashMap<>(payload);
+        JdbcPunishmentDiscordIdentity.appendVerifiedCurrentIdentity(
+                connection, plan.targetId(), discordPayload);
+        String discordSerialized = json.writeValueAsString(discordPayload);
         try (PreparedStatement network = connection.prepareStatement("""
                 INSERT INTO network_outbox(message_id, idempotency_key, destination, message_type,
                     protocol_version, payload_json, available_at, created_at)
@@ -373,7 +386,7 @@ public final class JdbcModerationStore implements ModerationStore {
                 """)) {
             discord.setBytes(1, UuidBytes.toBytes(UUID.randomUUID()));
             discord.setString(2, "case:" + plan.caseId().value() + ":discord-created");
-            discord.setString(3, serialized);
+            discord.setString(3, discordSerialized);
             discord.setTimestamp(4, Timestamp.from(plan.issuedAt()));
             discord.setTimestamp(5, Timestamp.from(plan.issuedAt()));
             discord.executeUpdate();

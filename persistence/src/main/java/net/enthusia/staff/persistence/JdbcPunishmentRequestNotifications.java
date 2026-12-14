@@ -225,8 +225,11 @@ final class JdbcPunishmentRequestNotifications {
         payload.put("requestId", request.requestId().toString());
         payload.put("requestRevision", request.revision());
         payload.put("requesterId", request.proposal().requester().id().toString());
+        payload.put("requesterName", request.proposal().requester().displayName());
+        payload.put("requesterRank", request.proposal().requester().rank().name());
         payload.put("targetId", request.proposal().targetId().toString());
         payload.put("reasonId", request.proposal().reasonId());
+        payload.put("publicReason", request.proposal().publicReason());
         payload.put("requiredRank", approvalMinimum(request.proposal().requiredRank()).name());
         payload.put("visibility", request.proposal().visibility().name());
         payload.put("occurrenceKey", occurrence.key());
@@ -257,6 +260,35 @@ final class JdbcPunishmentRequestNotifications {
             JdbcTransactionSupport.requireSingleUpdate(
                     statement.executeUpdate(),
                     "Punishment request Discord intent was not inserted"
+            );
+        }
+        if ("PUNISHMENT_REQUEST_SUBMITTED".equals(eventType)) {
+            insertDiscordReviewRequired(connection, request, occurrenceKey, serialized, now);
+        }
+    }
+
+    /**
+     * The punishments channel retains its complete immutable lifecycle log.
+     * A separate actionable REVIEW notice appears in the private alerts channel.
+     * This event intentionally does not approve or commit anything.
+     */
+    private static void insertDiscordReviewRequired(
+            Connection connection, PunishmentApprovalRequest request,
+            String occurrenceKey, String serialized, Instant now
+    ) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement("""
+                INSERT INTO discord_outbox(message_id, idempotency_key, destination, event_type,
+                    payload_json, available_at, created_at)
+                VALUES (?, ?, 'alerts', 'PUNISHMENT_APPROVAL_REQUIRED', ?, ?, ?)
+                """)) {
+            statement.setBytes(1, UuidBytes.toBytes(UUID.randomUUID()));
+            statement.setString(2, "punishment-review:" + request.requestId() + ':' + occurrenceKey);
+            statement.setString(3, serialized);
+            statement.setTimestamp(4, Timestamp.from(now));
+            statement.setTimestamp(5, Timestamp.from(now));
+            JdbcTransactionSupport.requireSingleUpdate(
+                    statement.executeUpdate(),
+                    "Punishment request review notification was not inserted"
             );
         }
     }

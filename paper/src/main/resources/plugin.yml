@@ -6,6 +6,7 @@ author: P2wn
 description: Enthusia Network staff and moderation runtime for Paper
 load: POSTWORLD
 softdepend:
+  - UnlimitedNameTags
   - voicechat
   - ViaVersion
   - floodgate
@@ -75,7 +76,7 @@ commands:
     permission: enthusiastaff.remove
   report:
     description: Submit a private player report with recent context
-    usage: /report <player|uuid> <reason-id> <description>
+    usage: /report <player>
   reports:
     description: Open staff report management
     usage: /reports
@@ -97,22 +98,33 @@ commands:
     usage: /staff [recover|-v|vanish|-nv|visible|inventory|tab <show|hide>]
     aliases: [sm, staffmode]
     permission: enthusiastaff.staffmode
+  staffsession:
+    description: Console-only read-only inspection of one durable Staff session UUID
+    usage: /staffsession inspect <canonical-uuid>
   staffinv:
     description: Toggle the persistent Staff Mode tools inventory on or off
     usage: /staffinv
     aliases: [staffinventory]
     permission: enthusiastaff.staffmode
+  follow:
+    description: Follow a player through their Spectator camera
+    usage: /follow <player>
+    permission: enthusiastaff.stafftools.spectate
   stafftools:
     description: Use the staff-mode operational tool menu and text fallbacks
-    usage: /stafftools | /stafftools help | /stafftools random | /stafftools spectate <player>
+    usage: /stafftools [help | random | launch | follow <player> | spectate <player> | flyspeed <1-10>]
     permission: enthusiastaff.stafftools.menu
   cheattester:
     description: Configure and run bounded evidence-only cheat tester probes and virtual fake bases
     usage: /cheattester <select|run|cancel|status|config|base>
     permission: enthusiastaff.cheattester
+  staffprobe:
+    description: Visit a probe from a moderation staff alert
+    usage: /staffprobe <probe-id>
+    permission: enthusiastaff.staffmode
   fakebase:
-    description: Manage bounded client-only fake-base probes
-    usage: /fakebase <create|extend|clear|teleport|status> [player]
+    description: Manage client-only fake bases and ore decoys
+    usage: /fakebase <create|ore|extend|clear|teleport|status> [player]
     permission: enthusiastaff.cheattester.fake-base
   vanish:
     description: Toggle durable rank-aware vanish or spectator tab presentation
@@ -155,6 +167,12 @@ commands:
     description: Remove this Minecraft account's current Discord link after confirmation
     usage: /unlink CONFIRM
 permissions:
+  enthusiastaff.punish.offduty:
+    description: Use /punish without an active Staff Mode session (grant deliberately, e.g. Mod and above)
+    default: false
+  rosechat.channel.staff:
+    description: Access the private RoseChat staff channel
+    default: false
   enthusiastaff.investigation.view:
     description: View active player investigation flags
     default: false
@@ -203,6 +221,9 @@ permissions:
   enthusiastaff.punish.configured:
     default: false
   enthusiastaff.punishment.requests.review:
+    default: false
+  enthusiastaff.punishment.requests.review.discord-offline:
+    description: Separate permission for reviewing punishments through Discord while not in Minecraft Staff Mode
     default: false
   enthusiastaff.punish.ip:
     default: false
@@ -299,14 +320,29 @@ permissions:
     default: false
   enthusiastaff.identity.helper:
     default: false
+    children:
+      enthusiastaff.staffchat: true
+      rosechat.channel.staff: true
   enthusiastaff.identity.mod:
     default: false
+    children:
+      enthusiastaff.staffchat: true
+      rosechat.channel.staff: true
   enthusiastaff.identity.admin:
     default: false
+    children:
+      enthusiastaff.staffchat: true
+      rosechat.channel.staff: true
   enthusiastaff.identity.owner:
     default: false
+    children:
+      enthusiastaff.staffchat: true
+      rosechat.channel.staff: true
   enthusiastaff.identity.developer:
     default: false
+    children:
+      enthusiastaff.staffchat: true
+      rosechat.channel.staff: true
   enthusiastaff.rank.helper:
     default: false
     children:
@@ -321,7 +357,6 @@ permissions:
       enthusiastaff.alerts: true
       enthusiastaff.freeze: true
       enthusiastaff.freeze.chat: true
-      enthusiastaff.staffmode: true
       enthusiastaff.stafftools.teleport: true
       enthusiastaff.stafftools.spectate: true
       enthusiastaff.stafftools.menu: true
@@ -364,6 +399,7 @@ permissions:
     default: false
     children:
       enthusiastaff.rank.helper: true
+      enthusiastaff.staffmode: true
       enthusiastaff.vanish: true
       enthusiastaff.history.view-sensitive: true
       enthusiastaff.punishment.requests.review: true

@@ -3,6 +3,7 @@ package net.enthusia.staff.discordbot;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Clock;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumSet;
@@ -20,6 +21,8 @@ import net.dv8tion.jda.api.Permission;
 import net.dv8tion.jda.api.entities.ApplicationInfo;
 import net.dv8tion.jda.api.entities.Guild;
 import net.dv8tion.jda.api.entities.Member;
+import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.entities.MessageEmbed;
 import net.dv8tion.jda.api.entities.User;
 import net.dv8tion.jda.api.entities.channel.concrete.TextChannel;
 import net.dv8tion.jda.api.events.ExceptionEvent;
@@ -46,6 +49,8 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
     private static final System.Logger LOGGER = System.getLogger(JdaDiscordGateway.class.getName());
 
     private final StaffBotConfiguration configuration;
+    private final String discordToken;
+    private final boolean staffInteractionsEnabled;
     private final StaffBotWorkerPool workers;
     private final InteractionReplayGuard interactions;
     private static final Duration INBOUND_CHAT_LIFETIME = Duration.ofSeconds(30);
@@ -55,8 +60,10 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
     private final DiscordChatSenderIdentityResolver chatSenderIdentities;
     private final Object lifecycleLock = new Object();
     private DiscordChatIngress chatIngress;
+    private volatile DiscordChatPostObserver chatPublicationObserver;
     private JDA jda;
     private JdaStaffModerationListener moderationListener;
+    private JdaDiscordInvestigationEvidenceListener investigationEvidenceListener;
     private JdaModerationUiPreviewListener previewListener;
     private ModerationReadApiServer productionReadApi;
     private AiModerationReadApiServer aiModerationReadApi;
@@ -83,14 +90,43 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
             Optional<StaffModerationRuntime> moderation,
             Optional<StaffBotChatBridgeConfiguration> chatConfiguration
     ) {
-        this.configuration = configuration;
+        this(configuration, configuration.discordToken(), true, workers, interactions,
+                moderation, chatConfiguration);
+    }
+
+    static JdaDiscordGateway publicChat(
+            StaffBotConfiguration configuration,
+            PublicChatDiscordConfiguration publicChat,
+            Optional<StaffModerationRuntime> identitySource,
+            StaffBotChatBridgeConfiguration chatConfiguration
+    ) {
+        Objects.requireNonNull(publicChat, "publicChat");
+        return new JdaDiscordGateway(configuration, publicChat.token(), false, null, null,
+                identitySource, Optional.of(chatConfiguration));
+    }
+
+    private JdaDiscordGateway(
+            StaffBotConfiguration configuration, String discordToken,
+            boolean staffInteractionsEnabled, StaffBotWorkerPool workers,
+            InteractionReplayGuard interactions,
+            Optional<StaffModerationRuntime> moderation,
+            Optional<StaffBotChatBridgeConfiguration> chatConfiguration
+    ) {
+        this.configuration = Objects.requireNonNull(configuration, "configuration");
+        this.discordToken = Objects.requireNonNull(discordToken, "discordToken");
+        this.staffInteractionsEnabled = staffInteractionsEnabled;
         this.workers = workers;
         this.interactions = interactions;
         this.moderation = moderation == null ? Optional.empty() : moderation;
         this.chatConfiguration = chatConfiguration == null ? Optional.empty() : chatConfiguration;
         this.chatSenderIdentities = new DiscordChatSenderIdentityResolver(playerId ->
-                this.moderation.flatMap(current ->
-                        current.reads().minecraftTarget(playerId).discordId().map(value -> value.value())));
+                this.moderation.flatMap(current -> {
+                    StaffModerationReadService.Target target = current.reads().minecraftTarget(playerId);
+                    return target.subject().flatMap(value ->
+                            DiscordChatMessagePresentation.mainDiscordUserId(
+                                    playerId, value.subject().mainMinecraftAccount(),
+                                    value.subject().discordUserIds()));
+                }));
         validateInteractionResources();
         validateRoleSyncBoundary();
     }
@@ -111,7 +147,23 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
         }
     }
 
+    void installChatPublicationObserver(DiscordChatPostObserver observer) {
+        Objects.requireNonNull(observer, "observer");
+        synchronized (lifecycleLock) {
+            if (jda != null || chatPublicationObserver != null
+                    || chatConfiguration.isEmpty()
+                    || configuration.environment() != StaffBotEnvironment.STAGING) {
+                throw new IllegalStateException(
+                        "post-send identity handoff requires an unstarted staging bridge");
+            }
+            chatPublicationObserver = observer;
+        }
+    }
+
     private void validateInteractionResources() {
+        if (!staffInteractionsEnabled) {
+            return;
+        }
         if (moderation.isPresent() && (workers == null || interactions == null)) {
             throw new IllegalArgumentException("moderation runtime requires bounded runtime resources");
         }
@@ -124,6 +176,9 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
     }
 
     private void validateRoleSyncBoundary() {
+        if (!staffInteractionsEnabled) {
+            return;
+        }
         moderation.flatMap(StaffModerationRuntime::roleSync).ifPresent(service -> {
             if (!roleSyncModeAllowed(configuration.environment(), service.configuration().mode())) {
                 throw new IllegalArgumentException("ES-D13 does not authorize production role-sync enforcement");
@@ -145,17 +200,28 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
                 throw new IllegalStateException("Discord gateway already started");
             }
             SessionListener listener = new SessionListener(
-                    configuration.environment(), observer, this::disableInteractions);
+                    configuration.environment(), observer, this::disableInteractions,
+                    staffInteractionsEnabled ? "staff" : "public_chat");
             JDABuilder builder = baseBuilder(listener);
             addInteractionListener(builder);
             addChatIngressListener(builder);
+            if (staffInteractionsEnabled && configuration.accountAgeGate().enabled()) {
+                try {
+                    builder.addEventListeners(new DiscordAccountAgeGateListener(
+                            configuration.environment().guildId(), Clock.systemUTC(),
+                            DiscordAccountAgeBypassStore.open(configuration.accountAgeGate().bypassFile()),
+                            workers, moderation.isEmpty() || configuration.uiPreviewEnabled()));
+                } catch (IOException error) {
+                    throw new IllegalStateException("account-age bypass store unavailable; refusing to start gate", error);
+                }
+            }
             jda = builder.build();
         }
     }
 
     private JDABuilder baseBuilder(SessionListener listener) {
-        return JDABuilder.createLight(configuration.discordToken(), gatewayIntents())
-                .enableCache(requiredCacheFlags())
+        return JDABuilder.createLight(discordToken, gatewayIntents())
+                .enableCache(staffInteractionsEnabled ? requiredCacheFlags() : Set.of())
                 .setMemberCachePolicy(MemberCachePolicy.NONE)
                 .setChunkingFilter(ChunkingFilter.NONE)
                 .setAutoReconnect(true)
@@ -167,8 +233,12 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
 
     private Set<GatewayIntent> gatewayIntents() {
         return gatewayIntents(
-                moderation.flatMap(StaffModerationRuntime::managedRoleShadow).isPresent(),
-                chatConfiguration.map(configuration -> !configuration.ingressRoutes().isEmpty()).orElse(false)
+                staffInteractionsEnabled
+                        && moderation.flatMap(StaffModerationRuntime::managedRoleShadow).isPresent(),
+                chatConfiguration.map(configuration -> !configuration.ingressRoutes().isEmpty()).orElse(false),
+                staffInteractionsEnabled
+                        && moderation.map(StaffModerationRuntime::investigationsEnabled).orElse(false),
+                staffInteractionsEnabled && configuration.accountAgeGate().enabled()
         );
     }
 
@@ -177,11 +247,22 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
     }
 
     static Set<GatewayIntent> gatewayIntents(boolean managedRoleShadowEnabled, boolean discordChatIngressEnabled) {
+        return gatewayIntents(managedRoleShadowEnabled, discordChatIngressEnabled, false);
+    }
+
+    static Set<GatewayIntent> gatewayIntents(
+            boolean managedRoleShadowEnabled, boolean discordChatIngressEnabled, boolean investigationsEnabled) {
+        return gatewayIntents(managedRoleShadowEnabled, discordChatIngressEnabled, investigationsEnabled, false);
+    }
+
+    static Set<GatewayIntent> gatewayIntents(
+            boolean managedRoleShadowEnabled, boolean discordChatIngressEnabled,
+            boolean investigationsEnabled, boolean accountAgeGateEnabled) {
         EnumSet<GatewayIntent> intents = EnumSet.noneOf(GatewayIntent.class);
-        if (managedRoleShadowEnabled) {
+        if (managedRoleShadowEnabled || accountAgeGateEnabled) {
             intents.add(GatewayIntent.GUILD_MEMBERS);
         }
-        if (discordChatIngressEnabled) {
+        if (discordChatIngressEnabled || investigationsEnabled) {
             intents.add(GatewayIntent.GUILD_MESSAGES);
             intents.add(GatewayIntent.MESSAGE_CONTENT);
         }
@@ -206,14 +287,18 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
     }
 
     private void addInteractionListener(JDABuilder builder) {
+        if (!staffInteractionsEnabled) {
+            return;
+        }
         if (configuration.uiPreviewEnabled()) {
             previewListener = new JdaModerationUiPreviewListener(
                     configuration.environment().guildId(),
                     interactions,
                     configuration.interactionCapacity(),
                     configuration.previewWebConfig(),
-                    configuration.discordToken(),
-                    moderation
+                    discordToken,
+                    moderation,
+                    configuration.accountAgeGate().enabled()
             );
             previewListener.startWeb();
             builder.addEventListeners(previewListener);
@@ -222,15 +307,21 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
         moderation.ifPresent(runtime -> {
             moderationListener = new JdaStaffModerationListener(
                     configuration.environment().guildId(), workers, interactions, runtime,
-                    configuration.moderationWebUri(), configuration.discordToken());
+                    configuration.moderationWebUri(), discordToken,
+                    configuration.accountAgeGate().enabled());
             builder.addEventListeners(moderationListener);
+            runtime.investigationService().ifPresent(service -> {
+                investigationEvidenceListener = new JdaDiscordInvestigationEvidenceListener(
+                        configuration.environment().guildId(), workers, service);
+                builder.addEventListeners(investigationEvidenceListener);
+            });
         });
     }
 
     @Override
     public void enableInteractions() {
         synchronized (lifecycleLock) {
-            if (jda == null) {
+            if (!staffInteractionsEnabled || jda == null) {
                 return;
             }
             moderation.ifPresent(runtime -> runtime.resumePunishments(jda));
@@ -238,7 +329,7 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
                 try {
                     ModerationReadApiService service = new ModerationReadApiService(
                             configuration.environment().guildId(), moderation.orElseThrow(), jda);
-                    productionReadApi = new ModerationReadApiServer(configuration.discordToken(), service,
+                    productionReadApi = new ModerationReadApiServer(discordToken, service,
                             configuration.moderationWebUri().orElseThrow().toString());
                     productionReadApi.start();
                 } catch (java.io.IOException exception) {
@@ -262,6 +353,9 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
                 previewListener.enable(jda);
             } else if (moderationListener != null) {
                 moderationListener.enable(jda);
+            }
+            if (investigationEvidenceListener != null) {
+                investigationEvidenceListener.enable();
             }
             enableRoleSync();
             enableManagedRoleShadow();
@@ -297,6 +391,10 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
     @SuppressWarnings("PMD.NullAssignment") // Clearing the closed API reference prevents later reuse.
     private void disableInteractions() {
         synchronized (lifecycleLock) {
+            if (!staffInteractionsEnabled) {
+                chatSenderIdentities.clear();
+                return;
+            }
             chatSenderIdentities.clear();
             moderation.ifPresent(StaffModerationRuntime::pausePunishments);
             if (previewListener != null) {
@@ -304,6 +402,9 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
             }
             if (moderationListener != null) {
                 moderationListener.disable();
+            }
+            if (investigationEvidenceListener != null) {
+                investigationEvidenceListener.disable();
             }
             if (roleSyncCoordinator != null) {
                 roleSyncCoordinator.disable();
@@ -343,14 +444,13 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
             return false;
         }
 
-        String content = chatContent(
-                message,
-                chatSenderIdentity(api, channel.getGuild(), message.minecraftPlayerId())
-        );
+        Optional<String> mainDiscordId = chatSenderIdentities.resolveFresh(message.minecraftPlayerId());
+        String content = chatContent(message, mainDiscordId,
+                minecraftChatName(message.minecraftPlayerId(), message.displayName()));
         try {
-            channel.sendMessage(content)
-                    .setAllowedMentions(List.of())
+            Message published = withoutChatMentions(channel.sendMessage(content))
                     .complete();
+            notifyChatPublished(channel, message.canonicalMessageId(), message.plainText(), published);
             return true;
         } catch (RuntimeException failure) {
             return false;
@@ -358,20 +458,17 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
     }
 
     static String chatContent(ChatBridgeOutboundMessage message) {
-        return chatContent(message, Optional.empty());
+        return chatContent(message, Optional.empty(),
+                DiscordChatMessagePresentation.minecraftName(Optional.empty(), message.displayName()));
     }
 
-    static String chatContent(
-            ChatBridgeOutboundMessage message,
-            Optional<String> linkedPresentation
-    ) {
+    static String chatContent(ChatBridgeOutboundMessage message, Optional<String> mainDiscordId,
+            String minecraftName) {
         Objects.requireNonNull(message, "message");
-        String prefix = sourcePrefix(message.sourceServerId(), linkedPresentation)
-                + message.displayName() + ": ";
-        int available = Math.max(0, 2_000 - prefix.length());
-        return prefix + truncateDiscordText(message.plainText(), available);
+        String prefix = DiscordChatMessagePresentation.sender(mainDiscordId, minecraftName) + ": ";
+        return prefix + truncateDiscordText(
+                DiscordChatMessagePresentation.body(message.plainText()), Math.max(0, 2_000 - prefix.length()));
     }
-
 
     @Override
     public boolean sendRendered(
@@ -398,25 +495,30 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
             return false;
         }
 
-        String content = renderedChatContent(
-                message,
-                chatSenderIdentity(api, channel.getGuild(), message.minecraftPlayerId())
-        );
+        Optional<String> mainDiscordId = chatSenderIdentities.resolveFresh(message.minecraftPlayerId());
+        String content = renderedChatContent(message, mainDiscordId,
+                minecraftChatName(message.minecraftPlayerId(), message.displayName()));
         if (artifacts.isEmpty()
                 || !channel.getGuild().getSelfMember().hasPermission(
                         channel, Permission.MESSAGE_ATTACH_FILES)) {
-            return sendRenderedText(channel, content);
+            return sendRenderedText(channel, content, message, mainDiscordId);
         }
 
         List<FileUpload> uploads = artifactUploads(artifacts);
         if (uploads.isEmpty()) {
-            return sendRenderedText(channel, content);
+            return sendRenderedText(channel, content, message, mainDiscordId);
         }
         try {
-            MessageCreateAction action = channel.sendMessage(content)
-                    .setAllowedMentions(List.of())
+            List<MessageEmbed> embeds = DiscordRichItemEmbeds.create(
+                    artifacts, minecraftChatName(message.minecraftPlayerId(), message.displayName()));
+            MessageCreateAction action = withoutChatMentions(channel.sendMessage(content))
                     .addFiles(uploads);
-            action.complete();
+            if (!embeds.isEmpty()) {
+                action.addEmbeds(embeds);
+            }
+            Message published = action.complete();
+            notifyChatPublished(
+                    channel, message.canonicalMessageId(), message.canonicalPlainText(), published);
             return true;
         } catch (RuntimeException failure) {
             // Delivery is ambiguous once the REST request is submitted; do not risk a duplicate
@@ -427,12 +529,25 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
         }
     }
 
+    private void notifyChatPublished(
+            TextChannel channel, String canonicalId, String canonicalText, Message posted) {
+        DiscordChatPostObserver observer = chatPublicationObserver;
+        if (observer == null) {
+            return;
+        }
+        try {
+            observer.published(new DiscordChatPublication(
+                    channel.getGuild().getIdLong(), channel.getIdLong(), posted.getId(),
+                    canonicalId, canonicalText));
+        } catch (RuntimeException failure) {
+            // Successful Discord delivery must never be retried merely because the
+            // independent moderation identity handoff failed. No private text in logs.
+            LOGGER.log(System.Logger.Level.WARNING, "post_send_identity_handoff_failed");
+        }
+    }
+
     private static List<FileUpload> artifactUploads(List<ChatBridgeArtifact> artifacts) {
-        List<ChatBridgeArtifact> ordered = artifacts.stream()
-                .filter(Objects::nonNull)
-                .sorted(Comparator.comparingInt(ChatBridgeArtifact::position)
-                        .thenComparing(ChatBridgeArtifact::filename))
-                .toList();
+        List<ChatBridgeArtifact> ordered = DiscordRichItemEmbeds.referencedArtifacts(artifacts);
         List<FileUpload> uploads = new ArrayList<>(ordered.size());
         try {
             for (ChatBridgeArtifact artifact : ordered) {
@@ -456,11 +571,14 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
         }
     }
 
-    private static boolean sendRenderedText(TextChannel channel, String content) {
+    private boolean sendRenderedText(
+            TextChannel channel, String content, ChatBridgeRenderedMessage original,
+            Optional<String> mainDiscordId) {
         try {
-            channel.sendMessage(content)
-                    .setAllowedMentions(List.of())
+            Message published = withoutChatMentions(channel.sendMessage(content))
                     .complete();
+            notifyChatPublished(
+                    channel, original.canonicalMessageId(), original.canonicalPlainText(), published);
             return true;
         } catch (RuntimeException failure) {
             return false;
@@ -468,58 +586,31 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
     }
 
     static String renderedChatContent(ChatBridgeRenderedMessage message) {
-        return renderedChatContent(message, Optional.empty());
+        return renderedChatContent(message, Optional.empty(),
+                DiscordChatMessagePresentation.minecraftName(Optional.empty(), message.displayName()));
     }
 
-    static String renderedChatContent(
-            ChatBridgeRenderedMessage message,
-            Optional<String> linkedPresentation
-    ) {
+    static String renderedChatContent(ChatBridgeRenderedMessage message,
+            Optional<String> mainDiscordId, String minecraftName) {
         Objects.requireNonNull(message, "message");
-        String prefix = sourcePrefix(message.sourceServerId(), linkedPresentation);
-        int available = Math.max(0, 2_000 - prefix.length());
-        String markdown = message.lineMarkdown();
-        if (markdown.length() <= available) {
-            return prefix + markdown;
+        String prefix = DiscordChatMessagePresentation.sender(mainDiscordId, minecraftName) + ": ";
+        String cleaned = DiscordChatMessagePresentation.body(message.bodyPlainText());
+        if (cleaned.isBlank()) {
+            cleaned = DiscordChatMessagePresentation.body(message.canonicalPlainText());
         }
-        String plain = message.linePlainText();
-        if (plain.length() <= available) {
-            return prefix + plain;
-        }
-        return prefix + truncateDiscordText(plain, available);
+        return prefix + truncateDiscordText(cleaned, Math.max(0, 2_000 - prefix.length()));
     }
 
-    private Optional<String> chatSenderIdentity(
-            JDA api,
-            Guild guild,
-            UUID minecraftPlayerId
-    ) {
-        Optional<String> discordId = chatSenderIdentities.resolve(minecraftPlayerId);
-        if (discordId.isEmpty()) {
-            return Optional.empty();
-        }
-        String id = discordId.orElseThrow();
-        Member member = guild.getMemberById(id);
-        if (member != null) {
-            return Optional.of("@" + escapeDiscordMarkdown(member.getEffectiveName()));
-        }
-        User user = api.getUserById(id);
-        if (user != null) {
-            return Optional.of("@" + escapeDiscordMarkdown(
-                    ModerationDiscordMessageMapper.displayName(user)));
-        }
-        return Optional.of("linked");
+    private String minecraftChatName(UUID playerId, String decorated) {
+        Optional<String> name = moderation.flatMap(current ->
+                current.reads().minecraftChatUsername(playerId));
+        return DiscordChatMessagePresentation.minecraftName(name, decorated);
     }
 
-    private static String sourcePrefix(
-            String sourceServerId,
-            Optional<String> linkedPresentation
-    ) {
-        Objects.requireNonNull(sourceServerId, "sourceServerId");
-        Objects.requireNonNull(linkedPresentation, "linkedPresentation");
-        return linkedPresentation
-                .map(value -> "[" + sourceServerId + " · " + value + "] ")
-                .orElseGet(() -> "[" + sourceServerId + "] ");
+    private static MessageCreateAction withoutChatMentions(MessageCreateAction action) {
+        // Defense in depth: normal chat, rich attachments, and fallback text never
+        // notify Discord users, roles, @everyone, or @here.
+        return action.setAllowedMentions(List.of());
     }
 
     static String escapeDiscordMarkdown(String value) {
@@ -598,6 +689,9 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
         if (moderationListener != null) {
             moderationListener.disable();
         }
+        if (investigationEvidenceListener != null) {
+            investigationEvidenceListener.disable();
+        }
     }
 
     @Override
@@ -607,6 +701,12 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
             current = jda;
         }
         return current == null || current.awaitShutdown(timeout.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    static Set<GatewayIntent> requiredGatewayIntents(boolean investigationsEnabled) {
+        return investigationsEnabled
+                ? Set.of(GatewayIntent.GUILD_MESSAGES, GatewayIntent.MESSAGE_CONTENT)
+                : Set.of();
     }
 
     static Set<CacheFlag> requiredCacheFlags() {
@@ -710,37 +810,67 @@ final class JdaDiscordGateway implements DiscordGateway, DiscordChatEgress, Disc
         private final DiscordGatewayObserver observer;
         private final Runnable disableInteractions;
         private final CallbackFence identityCallbacks = new CallbackFence();
+        private final DiscordGatewayReconnectDiagnostics reconnections =
+                new DiscordGatewayReconnectDiagnostics(System::nanoTime);
+        private final String gatewayRole;
 
         private SessionListener(
                 StaffBotEnvironment environment,
                 DiscordGatewayObserver observer,
-                Runnable disableInteractions
+                Runnable disableInteractions,
+                String gatewayRole
         ) {
             this.environment = environment;
             this.observer = observer;
             this.disableInteractions = disableInteractions;
+            this.gatewayRole = Objects.requireNonNull(gatewayRole, "gatewayRole");
         }
 
         @Override
         public void onReady(ReadyEvent event) {
+            logSessionRestored("ready");
             resolveIdentity(event.getJDA());
         }
 
         @Override
         public void onSessionResume(SessionResumeEvent event) {
+            logSessionRestored("resumed");
             resolveIdentity(event.getJDA());
         }
 
         @Override
         public void onSessionRecreate(SessionRecreateEvent event) {
+            logSessionRestored("recreated");
             resolveIdentity(event.getJDA());
         }
 
         @Override
         public void onSessionDisconnect(SessionDisconnectEvent event) {
+            // Emit only known numeric/enum close codes, never free-form close
+            // reasons or frame payloads (they are untrusted and may be private).
+            var code = event.getCloseCode();
+            var counters = reconnections.disconnected();
+            LOGGER.log(System.Logger.Level.WARNING,
+                    "discord_gateway_session_disconnected role={0} remote={1} "
+                    + "close_code={2} close_kind={3} total_events={4} episode_events={5}",
+                    gatewayRole, event.isClosedByServer(),
+                    code == null ? "unknown" : code.getCode(),
+                    code == null ? "unmapped" : code.name(),
+                    counters.totalEvents(), counters.episodeEvents());
             disableInteractions.run();
             identityCallbacks.invalidate();
             observer.onDisconnected();
+        }
+
+        private void logSessionRestored(String mode) {
+            // JDA session restoration precedes the separate, mandatory
+            // Discord identity check; this log never implies service readiness.
+            reconnections.restored().ifPresent(recovery ->
+                    LOGGER.log(System.Logger.Level.INFO,
+                            "discord_gateway_session_restored role={0} mode={1} "
+                            + "downtime_ms={2} episode_events={3} total_events={4}",
+                            gatewayRole, mode, recovery.downtimeMillis(),
+                            recovery.episodeEvents(), recovery.totalEvents()));
         }
 
         @Override

@@ -49,6 +49,17 @@ The existing coordinator validates a candidate before publication, rejects resta
 
 `messages.yml` participates in that same reload chain. A message candidate is parsed and validated before the existing reload runs, then published as one immutable snapshot only after the delegated reload succeeds. If message validation or the delegated reload fails, the previous message catalog remains active.
 
+## Staff Mode for in-game moderation
+
+In the `config.yml` `moderation-duty` section, punishments default to off-duty access and report changes default to requiring Staff Mode. Explicit settings on an existing server still apply. The settings take effect after a successful `/estaff config reload`.
+
+- `require-staff-mode-for-punishments` controls the in-game punishment workflow, including `/punish`, direct punishment aliases, and approval requests and decisions in commands and menus.
+- `require-staff-mode-for-report-changes` controls staff report changes made through `/reports` or its menu, such as claiming, routing for review, and closing a report.
+
+Set a requirement to `false` to allow that workflow outside Staff Mode. Staff still need the normal rank and permissions. Helpers can open `/punish` off duty and directly apply configured kicks, temporary mutes, and temporary reputation restrictions. Permanent or custom sanctions and other Helper proposals require approval. Helpers cannot apply or approve bans. Sanction changes and removals, web and Discord actions, and Staff Mode tools keep their existing requirements.
+
+Permanent staff identities grant `/staffchat` and access to the private RoseChat `staff` channel. Staff joins, departures, and backend switches are shown to staff on the affected backends. The SMP backend also sends a `StaffChat` embed through DiscordSRV when it has a dedicated `staff` channel mapping. A missing or shared mapping suppresses Discord delivery.
+
 ## Message configuration
 
 C1 introduced the strict `messages.yml` catalog with `/estaff` responses. C1.1 adds `/vanish` command responses without changing the authorization or persistence rules. Shipped defaults reproduce the current wording.
@@ -75,7 +86,7 @@ Internal audit/security log messages and raw runtime diagnostic details are not 
 
 The plugin ships `ranks.yml` schema 1 and creates it if missing without overwriting your existing file. **This is a validation-only candidate; changing its grants, inheritance or setting names does not change anyone's actual abilities.** The running permission checks, duty/session rules, punishment policy, hierarchy protections, and vanish reconciliation still use their existing authoritative code. Neither `/estaff reload` nor a server restart activates preview capabilities.
 
-`/estaff config validate` checks the schema, complete rank table, recognized typed capability IDs, exact key spelling, duplicate YAML keys/array entries, rank inheritance constraints, and separation of the Developer technical branch and non-player SYSTEM identity. An invalid candidate is reported but cannot apply a partial permission change. Shipped defaults represent the current **rank dimension** for selected Staff Mode capabilities, not a complete authorization decision (direct permissions and session/context rules still apply).
+`/estaff config validate` checks the schema, complete rank table, recognized typed capability IDs, exact key spelling, duplicate YAML keys/array entries, a single YAML document, rank inheritance constraints, and separation of the Developer technical branch and non-player SYSTEM identity. An invalid candidate is reported but cannot apply a partial permission change. Shipped defaults represent the current **rank dimension** for selected Staff Mode capabilities, not a complete authorization decision (direct permissions and session/context rules still apply).
 
 Allowed v1 rank names: HELPER, MOD, DEVELOPER, ADMIN, FOUNDER, SYSTEM. A rank may inherit only from a strictly lower rank on the moderation chain. Developer and SYSTEM cannot inherit; SYSTEM cannot receive grants. The canonical typed capability identifiers are defined in `StaffCapability.java`. This early schema models only the limited rank decisions audited in [the C2 authority audit](configurability-c2-rank-capability-audit.md); it does not offer configurable punishment approval or arbitrary command permission overrides.
 
@@ -100,3 +111,8 @@ The staged migration is:
 7. remaining GUIs and integrations.
 
 Policy and presentation remain separate. Security/correctness invariants remain code-owned.
+
+
+### Founder Staff Mode tab roster
+
+Velocitab shows `[SM]` on eligible Staff Mode entries in its normal tab group. To show the network-wide roster when groups list players from the same server only, add `<enthusiastaff_founder_staff_mode>` to each Velocitab group footer using the MiniMessage formatter and MiniPlaceholders hook. The placeholder renders player names only for Founders when Velocity has verified Staff Mode presence. It renders empty for other viewers and when the presence snapshot is unavailable.

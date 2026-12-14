@@ -6,11 +6,13 @@ import java.time.Clock;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
+import net.enthusia.staff.domain.player.PlayerNames;
 import net.dv8tion.jda.api.JDA;
 import net.enthusia.staff.persistence.DiscordRoleSyncPersistenceRuntime;
 import net.enthusia.staff.persistence.DiscordStaffReadRuntime;
 
-/** Owns every D06/D07/D13/D16 database, authority, component, enforcement, and role-sync resource. */
+/** Owns D06/D07/D09/D13/D16 authority, investigation, role-sync and review resources. */
 final class StaffModerationRuntime implements AutoCloseable {
     private final DiscordStaffReadRuntime data;
     private final StaffModerationReadService readService;
@@ -24,6 +26,7 @@ final class StaffModerationRuntime implements AutoCloseable {
     private final Optional<ManagedRoleShadowService> managedRoleShadow;
     private final Optional<DiscordPunishmentRuntime> punishments;
     private final HttpStaffAuthorityClient authority;
+    private final Optional<DiscordInvestigationRuntime> investigations;
 
     private StaffModerationRuntime(
             DiscordStaffReadRuntime data,
@@ -37,7 +40,8 @@ final class StaffModerationRuntime implements AutoCloseable {
             Optional<DiscordCommandBridgeCoordinator> console,
             Optional<ManagedRoleShadowService> managedRoleShadow,
             Optional<DiscordPunishmentRuntime> punishments,
-            HttpStaffAuthorityClient authority
+            HttpStaffAuthorityClient authority,
+            Optional<DiscordInvestigationRuntime> investigations
     ) {
         this.data = data;
         this.readService = reads;
@@ -51,6 +55,7 @@ final class StaffModerationRuntime implements AutoCloseable {
         this.managedRoleShadow = managedRoleShadow;
         this.punishments = punishments;
         this.authority = authority;
+        this.investigations = investigations;
     }
 
     static Optional<StaffModerationRuntime> open(
@@ -67,23 +72,41 @@ final class StaffModerationRuntime implements AutoCloseable {
                 DiscordPunishmentConfiguration.fromEnvironment(values);
         Optional<DiscordCommandBridgeConfiguration> commandConfiguration =
                 DiscordCommandBridgeConfiguration.fromEnvironment(values);
-        if (configuration.isEmpty() && (punishmentConfiguration.isPresent() || commandConfiguration.isPresent())) {
-            throw new IllegalArgumentException("Discord actions require the staff moderation runtime");
+        Optional<DiscordInvestigationConfiguration> investigationConfiguration =
+                DiscordInvestigationConfiguration.fromEnvironment(values);
+        validateDependencies(configuration, punishmentConfiguration, investigationConfiguration);
+        if (configuration.isEmpty() && commandConfiguration.isPresent()) {
+            throw new IllegalArgumentException("Discord command bridge requires the staff moderation runtime");
         }
         return configuration.map(value -> open(
                 value,
                 punishmentConfiguration,
                 commandConfiguration,
+                investigationConfiguration,
                 guildId,
                 interactionCapacity,
                 interactionTtl
         ));
     }
 
+    private static void validateDependencies(
+            Optional<StaffModerationConfiguration> moderation,
+            Optional<DiscordPunishmentConfiguration> punishment,
+            Optional<DiscordInvestigationConfiguration> investigation
+    ) {
+        if (moderation.isEmpty() && (punishment.isPresent() || investigation.isPresent())) {
+            throw new IllegalArgumentException("Discord writes require the staff moderation runtime");
+        }
+        if (investigation.isPresent() && punishment.isEmpty()) {
+            throw new IllegalArgumentException("D09 investigations require D07 Discord enforcement");
+        }
+    }
+
     private static StaffModerationRuntime open(
             StaffModerationConfiguration configuration,
             Optional<DiscordPunishmentConfiguration> punishmentConfiguration,
             Optional<DiscordCommandBridgeConfiguration> commandConfiguration,
+            Optional<DiscordInvestigationConfiguration> investigationConfiguration,
             long guildId,
             int interactionCapacity,
             Duration interactionTtl
@@ -93,6 +116,7 @@ final class StaffModerationRuntime implements AutoCloseable {
         MinecraftProfileLookup profiles = null;
         DiscordRoleSyncPersistenceRuntime rolePersistence = null;
         Optional<DiscordPunishmentRuntime> punishments = Optional.empty();
+        Optional<DiscordInvestigationRuntime> investigations = Optional.empty();
         try {
             StaffModerationReadService reads = new StaffModerationReadService(data, clock);
             HttpStaffAuthorityClient authority = new HttpStaffAuthorityClient(
@@ -120,24 +144,22 @@ final class StaffModerationRuntime implements AutoCloseable {
                     new DiscordCommandBridgeCoordinator(
                             new DiscordCommandActorResolver(data::subjectForDiscord),
                             new HttpMinecraftCommandBridgeClient(
-                                    value.endpoints(), value.credential(), value.timeout())
+                                    value.endpoints(), value.credential(), value.timeout()),
+                            value.allowedChannelId()
                     ));
             Optional<ManagedRoleShadowService> managedRoleShadow = configuration.managedRoleShadow().map(value ->
                     new ManagedRoleShadowService(data, value, new com.fasterxml.jackson.databind.ObjectMapper()));
             punishments = punishmentConfiguration.map(value -> DiscordPunishmentRuntime.open(
-                    configuration.database(),
-                    value,
-                    reads,
-                    actors,
-                    guildId,
-                    interactionCapacity,
-                    interactionTtl
-            ));
+                    configuration.database(), value, reads, actors, guildId, interactionCapacity, interactionTtl));
+            investigations = investigationConfiguration.map(value -> DiscordInvestigationRuntime.open(
+                    investigationDependencies(configuration, punishmentConfiguration, reads, actors), value, guildId));
             return new StaffModerationRuntime(
                     data, reads, actors, authorization, components, profiles,
-                    roleSync, Optional.ofNullable(rolePersistence), console, managedRoleShadow, punishments, authority
+                    roleSync, Optional.ofNullable(rolePersistence), console, managedRoleShadow,
+                    punishments, authority, investigations
             );
         } catch (RuntimeException exception) {
+            investigations.ifPresent(DiscordInvestigationRuntime::close);
             punishments.ifPresent(DiscordPunishmentRuntime::close);
             if (rolePersistence != null) {
                 rolePersistence.close();
@@ -150,6 +172,18 @@ final class StaffModerationRuntime implements AutoCloseable {
         }
     }
 
+    private static DiscordInvestigationRuntime.Dependencies investigationDependencies(
+            StaffModerationConfiguration configuration,
+            Optional<DiscordPunishmentConfiguration> punishmentConfiguration,
+            StaffModerationReadService reads,
+            LinkedStaffActorResolver actors
+    ) {
+        DiscordPunishmentConfiguration punishment = punishmentConfiguration.orElseThrow();
+        return new DiscordInvestigationRuntime.Dependencies(
+                configuration.database(), configuration, punishment.authorizationLimits(), reads, actors
+        );
+    }
+
     StaffModerationReadService reads() {
         return readService;
     }
@@ -158,6 +192,25 @@ final class StaffModerationRuntime implements AutoCloseable {
         return data.discordHistory(
                 new net.enthusia.staff.domain.moderation.DiscordGuildId(Long.toUnsignedString(guildId)),
                 new net.enthusia.staff.domain.moderation.DiscordUserId(Long.toUnsignedString(userId)), 50);
+    }
+
+    net.enthusia.staff.persistence.DiscordStaffReadRuntime.ReviewPulse reviewPulse() {
+        return data.reviewPulse(java.time.Instant.now());
+    }
+
+    java.util.List<net.enthusia.staff.persistence.DiscordStaffReadRuntime.PendingReview> pendingReviews(int limit) {
+        return data.pendingReviews(java.time.Instant.now(), limit);
+    }
+
+    java.util.List<net.enthusia.staff.persistence.DiscordStaffReadRuntime.PendingReport> pendingReports(int limit) {
+        return data.pendingReports(limit);
+    }
+
+    java.util.List<net.enthusia.staff.persistence.DiscordStaffReadRuntime.PendingAltAlert> pendingAltAlerts(int limit) {
+        if (investigations.isEmpty()) {
+            return java.util.List.of();
+        }
+        return data.pendingAltAlerts(limit);
     }
 
     LinkedStaffActorResolver actors() {
@@ -170,6 +223,10 @@ final class StaffModerationRuntime implements AutoCloseable {
 
     SignedComponentCodec components() {
         return componentCodec;
+    }
+
+    String playerName(UUID playerId) {
+        return data.player(playerId).map(PlayerNames::label).orElse(PlayerNames.UNKNOWN_PLAYER);
     }
 
     MinecraftProfileLookup minecraftProfiles() {
@@ -196,26 +253,40 @@ final class StaffModerationRuntime implements AutoCloseable {
         return authority;
     }
 
+    Optional<DiscordInvestigationService> investigationService() {
+        return investigations.map(DiscordInvestigationRuntime::service);
+    }
+
+    boolean investigationsEnabled() {
+        return investigations.isPresent();
+    }
+
     void resumePunishments(JDA jda) {
         punishments.ifPresent(runtime -> runtime.resume(jda));
+        investigations.ifPresent(runtime -> runtime.resume(jda));
     }
 
     void pausePunishments() {
+        investigations.ifPresent(DiscordInvestigationRuntime::pause);
         punishments.ifPresent(DiscordPunishmentRuntime::pause);
     }
 
     @Override
     public void close() {
         try {
-            punishments.ifPresent(DiscordPunishmentRuntime::close);
+            investigations.ifPresent(DiscordInvestigationRuntime::close);
         } finally {
             try {
-                roleSyncPersistence.ifPresent(DiscordRoleSyncPersistenceRuntime::close);
+                punishments.ifPresent(DiscordPunishmentRuntime::close);
             } finally {
                 try {
-                    minecraftProfiles.close();
+                    roleSyncPersistence.ifPresent(DiscordRoleSyncPersistenceRuntime::close);
                 } finally {
-                    data.close();
+                    try {
+                        minecraftProfiles.close();
+                    } finally {
+                        data.close();
+                    }
                 }
             }
         }
