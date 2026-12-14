@@ -110,7 +110,7 @@ For PRs: **merge candidate / active but blocked / superseded by exact PR/commit 
 
 - `README.md` already links many flat documentation pages.
 - `ENTHUSIASTAFF-GOALS.md` is long and mixes desired scope with older assumptions.
-- `WORKSPACE-MANIFEST.md` and `UPGRADE-MANIFEST.md` contain stale checkpoints and historic pre-deployment material.
+- `WORKSPACE-MANIFEST.md` contains stale checkpoints; the [early upgrade manifest](../history/archive/early-upgrade-manifest/README.md) is archived historical pre-deployment material.
 - `docs/current-roadmap.md` has a dated 2026-10-07 reconciliation.
 - `docs/repository-cleanup-audit.md` is the prior, non-destructive initial audit; this plan extends rather than replaces it.
 - `ai-agents/` contains handoff and package registries that may still be referenced by active work.

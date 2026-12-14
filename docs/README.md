@@ -40,7 +40,7 @@ The **current physical layout is still at the repository root**. The proposed `s
 4. **Human-readable procedures:** [source-controlled Wiki](wiki/README.md) and focused docs. The [published wiki](https://github.com/wsg138/EnthusiaStaff/wiki) may lag the reviewed Markdown source until the protected publish workflow is run.
 5. **Historical records:** [timeline](history/TIMELINE.md), [source catalog](history/SOURCE-CATALOG.md), dated migration decisions and agent handoffs preserve the design/evidence *as of that date*. They are not a current status override.
 
-In particular, [`WORKSPACE-MANIFEST.md`](../WORKSPACE-MANIFEST.md), [`UPGRADE-MANIFEST.md`](../UPGRADE-MANIFEST.md), older audits under `reports/`, and historical LiteBans migration instructions contain dated assumptions. Some remain referenced by validators, so they are preserved until a dependency-aware move is validated.
+In particular, [`WORKSPACE-MANIFEST.md`](../WORKSPACE-MANIFEST.md), the [archived early upgrade manifest](history/archive/early-upgrade-manifest/README.md), the [archived August 5 completion audit](history/archive/project-completion-audit-2026-08-05/README.md), and older reports contain dated assumptions. The workspace manifest remains at its validator-dependent path. Archived records preserve original evidence and do not authorize deployment.
 
 ## Wiki and review
 

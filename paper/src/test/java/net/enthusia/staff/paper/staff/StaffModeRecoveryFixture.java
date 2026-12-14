@@ -22,11 +22,13 @@ import java.util.UUID;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
 import java.util.logging.Logger;
 import net.enthusia.staff.domain.ports.StaffSessionStore;
 import net.enthusia.staff.domain.staff.StaffSessionSnapshot;
 import net.enthusia.staff.domain.staff.StaffSessionState;
 import net.enthusia.staff.domain.staff.StaffSessionOwnership;
+import org.bukkit.GameMode;
 import org.bukkit.NamespacedKey;
 import org.bukkit.Material;
 import org.bukkit.Server;
@@ -53,6 +55,15 @@ final class StaffModeRecoveryFixture {
     final ItemStack[] contents = new ItemStack[41];
     ItemStack cursor = tool;
     boolean storageAvailable = true;
+    boolean invulnerable;
+    boolean collidable = true;
+    boolean canPickupItems = true;
+    boolean unrestricted;
+    boolean moderator;
+    boolean allowFlight;
+    boolean flying;
+    GameMode gameMode = GameMode.SURVIVAL;
+    Runnable rankTick;
     boolean failRead;
     boolean closeAccepted = true;
     boolean closed;
@@ -77,9 +88,13 @@ final class StaffModeRecoveryFixture {
         }
         throw new AssertionError(method);
     });
-    final Player player = proxy(Player.class, this::playerCall);
+    final Player player = proxy(PlayerWithHandle.class, this::playerCall);
     final GlobalRegionScheduler global = proxy(GlobalRegionScheduler.class, (method, args) -> {
-        globalTasks.addLast((Runnable) args[1]);
+        if (method.getName().equals("runAtFixedRate")) {
+            rankTick = () -> ((Consumer<?>) args[1]).accept(null);
+            return null;
+        }
+        globalTasks.addLast(asRunnable(args[1]));
         return null;
     });
     final PluginManager plugins = proxy(PluginManager.class, (method, args) -> null);
@@ -145,10 +160,53 @@ final class StaffModeRecoveryFixture {
         };
     }
 
+    void clearInventory() {
+        java.util.Arrays.fill(contents, null);
+        entityTasks.addLast(() -> player.setItemOnCursor(null));
+        runEntityTasks();
+    }
+
     Object playerCall(Method method, Object[] args) {
         return switch (method.getName()) {
             case "getUniqueId" -> PLAYER_ID;
-            case "hasPermission" -> false;
+            case "hasPermission" -> (unrestricted && StaffModeManager.UNRESTRICTED_PERMISSION.equals(args[0]))
+                    || (moderator && ("enthusiastaff.identity.mod".equals(args[0])
+                            || StaffToolDefinition.SPECTATE.permission().equals(args[0])));
+            case "getGameMode" -> gameMode;
+            case "setGameMode" -> {
+                assertTrue(entityOwned);
+                gameMode = (GameMode) args[0];
+                yield null;
+            }
+            case "getAllowFlight" -> allowFlight;
+            case "isFlying" -> flying;
+            case "setAllowFlight" -> {
+                assertTrue(entityOwned);
+                allowFlight = (Boolean) args[0];
+                yield null;
+            }
+            case "setFlying" -> {
+                assertTrue(entityOwned);
+                flying = (Boolean) args[0];
+                yield null;
+            }
+            case "getHandle" -> new StoredPlayerFlag(invulnerable);
+            case "isInvulnerable" -> invulnerable;
+            case "isCollidable" -> collidable;
+            case "getCanPickupItems" -> canPickupItems;
+            case "setInvulnerable" -> {
+                assertTrue(entityOwned);
+                invulnerable = (Boolean) args[0];
+                yield null;
+            }
+            case "setCollidable" -> {
+                collidable = (Boolean) args[0];
+                yield null;
+            }
+            case "setCanPickupItems" -> {
+                canPickupItems = (Boolean) args[0];
+                yield null;
+            }
             case "getScheduler" -> entity;
             case "getInventory" -> inventory;
             case "getItemOnCursor" -> cursor;
@@ -161,6 +219,12 @@ final class StaffModeRecoveryFixture {
             default -> throw new AssertionError(method);
         };
     }
+
+    public interface PlayerWithHandle extends Player {
+        StoredPlayerFlag getHandle();
+    }
+
+    public record StoredPlayerFlag(boolean isInvulnerable) {}
 
     void runEntityTasks() {
         while (!globalTasks.isEmpty() || !entityTasks.isEmpty()) {
@@ -261,6 +325,24 @@ static final class QueuedWorkers extends AbstractExecutorService {
 
 // Paper/JUnit is not J2EE; the interface's defining loader guarantees proxy visibility.
 @SuppressWarnings("PMD.UseProperClassLoader")
+// Paper's GlobalRegionScheduler takes a Runnable for execute() but a
+// Consumer<ScheduledTask> for runDelayed()/runAtFixedRate(); the production
+// lambdas ignore the ScheduledTask, so adapt consumers to queue as Runnables.
+private static Runnable asRunnable(Object task) {
+    if (task instanceof Runnable runnable) {
+        return runnable;
+    }
+    if (task instanceof Consumer<?> consumer) {
+        return () -> acceptUnchecked(consumer);
+    }
+    throw new AssertionError("unexpected scheduler task: " + task);
+}
+
+@SuppressWarnings("unchecked")
+private static <T> void acceptUnchecked(Consumer<T> consumer) {
+    consumer.accept(null);
+}
+
 private static <T> T proxy(Class<T> type, BiFunction<Method, Object[], Object> call) {
     return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[]{type},
             (instance, method, args) -> call.apply(method, args)));
