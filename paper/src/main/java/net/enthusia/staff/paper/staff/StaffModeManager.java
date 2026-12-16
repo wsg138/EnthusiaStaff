@@ -93,6 +93,11 @@ public final class StaffModeManager implements Listener {
     private final StaffRecoveryRetryRegistry scheduledRecoveryRetries = new StaffRecoveryRetryRegistry();
     private final java.util.Set<UUID> storageNotReadyNotices = ConcurrentHashMap.newKeySet();
     private final StaffModeHandoffIntentRegistry handoffResumes;
+    private static final int RETURN_RELEASE_ATTEMPTS = 3;
+    private final Map<UUID, StaffModeSourceReturn> sourceReturns = new ConcurrentHashMap<>();
+    // A reconnect must not read an unapplied source claim as a normal, active local profile.
+    private final Map<UUID, Object> pendingSourceReturns = new ConcurrentHashMap<>();
+    private final Map<UUID, StaffSessionSnapshot> deferredSourceReleases = new ConcurrentHashMap<>();
     private final StaffModeSourceHandoffRegistry sourceHandoffs = new StaffModeSourceHandoffRegistry();
     private final StaffModeActivationCoordinator activation;
     private final StaffToolLayout toolLayout;
@@ -327,8 +332,10 @@ public final class StaffModeManager implements Listener {
     }
 
     public boolean cancelBackendHandoffResume(UUID playerId, UUID transferId) {
-        handoffResumes.cancel(playerId, transferId);
-        abandonHandoffGap(playerId);
+        // A delayed cancellation must not clear another transfer's visibility guard.
+        if (handoffResumes.cancel(playerId, transferId)) {
+            abandonHandoffGap(playerId);
+        }
         return true;
     }
 
@@ -377,6 +384,140 @@ public final class StaffModeManager implements Listener {
         return result;
     }
 
+    /**
+     * Unlike legacy ROLLBACK, a failed transfer with a detached lease must never call enter()
+     * or replace the inventory snapshot. Only the original, still-connected source may resume it.
+     */
+    public CompletableFuture<Boolean> resumeFailedHandoff(
+            UUID playerId, UUID sessionId, long detachedRevision, UUID transferId
+    ) {
+        StaffModeSourceReturn receipt = sourceReturns.get(playerId);
+        if (receipt == null || !receipt.matches(playerId, sessionId, detachedRevision, transferId, serverId)
+                || !handoffGaps.contains(playerId) || transitions.contains(playerId)) {
+            return CompletableFuture.completedFuture(false);
+        }
+        CompletableFuture<Boolean> result = new CompletableFuture<>();
+        onEntity(playerId, player -> {
+            try {
+                if (result.isCancelled() || !eligibleForReturn(player, receipt)
+                        || !sourceReturns.remove(playerId, receipt)) {
+                    result.complete(false);
+                    return;
+                }
+                Object attempt = recoveryGate.beginAttempt(playerId);
+                if (attempt == null || pendingSourceReturns.putIfAbsent(playerId, attempt) != null
+                        || !submit(() -> reclaimSource(receipt, attempt, result))) {
+                    finishRejectedReturn(playerId, attempt, result);
+                }
+            } catch (RuntimeException exception) {
+                result.completeExceptionally(exception);
+            }
+        }, () -> result.complete(false), result::completeExceptionally);
+        return result;
+    }
+
+    private boolean eligibleForReturn(Player player, StaffModeSourceReturn receipt) {
+        UUID playerId = receipt.source().staffId();
+        return receipt.stillHere(player, clock.instant()) && handoffGaps.contains(playerId)
+                && !active.containsKey(playerId) && !pendingLocalSessions.containsKey(playerId)
+                && PaperStaffRankResolver.resolve(player::hasPermission).filter(StaffRank::canUseStaffMode).isPresent()
+                && receipt.holdsRestoredInventory(player);
+    }
+
+    private void reclaimSource(StaffModeSourceReturn receipt, Object attempt, CompletableFuture<Boolean> result) {
+        UUID playerId = receipt.source().staffId();
+        try {
+            StaffSessionStore loaded = store.get();
+            if (loaded == null || result.isCancelled() || !recoveryGate.owns(playerId, attempt)
+                    || !receipt.validAt(clock.instant())) {
+                finishRejectedReturn(playerId, attempt, result);
+                return;
+            }
+            StaffSessionSnapshot returned = loaded.resumeFailedHandoff(receipt.source(), clock.instant()).orElse(null);
+            if (!receipt.ownsReturn(returned)) {
+                finishRejectedReturn(playerId, attempt, result);
+                return;
+            }
+            Runnable release = () -> releaseUnappliedReturn(loaded, returned, attempt, result, RETURN_RELEASE_ATTEMPTS);
+            onEntity(playerId, player -> {
+                try {
+                    if (result.isCancelled() || !recoveryGate.owns(playerId, attempt)
+                            || !eligibleForReturn(player, receipt)) {
+                        release.run();
+                        return;
+                    }
+                } catch (RuntimeException exception) {
+                    release.run();
+                    return;
+                }
+                pendingLocalSessions.put(playerId, returned);
+                try {
+                    finishActiveRecovery(playerId, returned, loaded, player);
+                    result.complete(active.get(playerId) == returned);
+                } catch (RuntimeException exception) {
+                    recoveryGate.retry(playerId, attempt);
+                    result.completeExceptionally(exception);
+                    plugin.getLogger().log(Level.SEVERE, "Failed-transfer Staff activation did not complete", exception);
+                } finally {
+                    pendingSourceReturns.remove(playerId, attempt);
+                }
+            }, release, exception -> release.run());
+        } catch (RuntimeException exception) {
+            finishRejectedReturn(playerId, attempt, result);
+            plugin.getLogger().log(Level.SEVERE, "Staff failed-transfer return could not be completed", exception);
+        }
+    }
+
+    private void releaseUnappliedReturn(StaffSessionStore loaded, StaffSessionSnapshot returned,
+                                        Object attempt, CompletableFuture<Boolean> result, int remaining) {
+        UUID playerId = returned.staffId();
+        if (submit(() -> {
+            try {
+                if (pendingSourceReturns.get(playerId) == attempt && !active.containsKey(playerId)
+                        && !pendingLocalSessions.containsKey(playerId)
+                        && !loaded.releaseFailedHandoff(returned, clock.instant())) {
+                    plugin.getLogger().warning("Unapplied Staff return no longer owns the source lease for " + playerId);
+                }
+            } catch (RuntimeException exception) {
+                plugin.getLogger().log(Level.SEVERE, "Unapplied Staff return could not release its source", exception);
+                deferUnappliedReturn(returned, attempt, result);
+                return;
+            }
+            finishRejectedReturn(playerId, attempt, result);
+        })) {
+            return;
+        }
+        if (remaining > 1) {
+            try {
+                plugin.getServer().getGlobalRegionScheduler().runDelayed(plugin, ignored ->
+                        releaseUnappliedReturn(loaded, returned, attempt, result, remaining - 1), 5L);
+                return;
+            } catch (RuntimeException exception) {
+                plugin.getLogger().log(Level.WARNING, "Staff source return retry unavailable", exception);
+            }
+        }
+        plugin.getLogger().severe("Staff source return queue exhausted; saved lease held for recovery for " + playerId);
+        deferUnappliedReturn(returned, attempt, result);
+    }
+
+    private void deferUnappliedReturn(StaffSessionSnapshot returned, Object attempt, CompletableFuture<Boolean> result) {
+        UUID playerId = returned.staffId();
+        if (pendingSourceReturns.get(playerId) == attempt) {
+            deferredSourceReleases.put(playerId, returned);
+            pendingSourceReturns.remove(playerId, attempt);
+            recoveryGate.retry(playerId, attempt);
+        }
+        result.complete(false);
+    }
+
+    private void finishRejectedReturn(UUID playerId, Object attempt, CompletableFuture<Boolean> result) {
+        if (attempt != null) {
+            pendingSourceReturns.remove(playerId, attempt);
+        }
+        recoveryGate.complete(playerId, attempt, () -> true);
+        result.complete(false);
+    }
+
     public boolean abortBackendHandoffSource(UUID playerId, UUID transferId) {
         return sourceHandoffs.abort(playerId, transferId);
     }
@@ -386,6 +527,7 @@ public final class StaffModeManager implements Listener {
             return;
         }
         plugin.getServer().getGlobalRegionScheduler().runAtFixedRate(plugin, task -> {
+            sourceReturns.values().removeIf(receipt -> !receipt.validAt(clock.instant()));
             for (UUID playerId : active.keySet()) {
                 Object ticket = beginRankCheck(playerId);
                 if (ticket == null) {
@@ -543,6 +685,7 @@ public final class StaffModeManager implements Listener {
     public void onJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
         UUID playerId = player.getUniqueId();
+        sourceReturns.remove(playerId);
         isUnrestricted(player);
         if (handoffResumes.consume(playerId).isPresent()) {
             StaffRank rank = PaperStaffRankResolver.resolve(player::hasPermission).orElse(null);
@@ -588,6 +731,12 @@ public final class StaffModeManager implements Listener {
     }
 
     private void recoverFromStorage(UUID playerId, StaffRank rankSnapshot, Object recoveryAttempt) {
+        if (pendingSourceReturns.containsKey(playerId)) {
+            if (recoveryGate.retry(playerId, recoveryAttempt)) {
+                scheduleRecoveryRetry(playerId);
+            }
+            return;
+        }
         StaffSessionStore loaded = store.get();
         if (loaded == null) {
             retryWhenStorageAvailable(playerId, recoveryAttempt);
@@ -595,6 +744,13 @@ public final class StaffModeManager implements Listener {
         }
         storageNotReadyNotices.remove(playerId);
         try {
+            // If all bounded release submissions failed, settle that exact owner revision
+            // before reconnect recovery can mistake an unapplied claim for an active profile.
+            StaffSessionSnapshot deferred = deferredSourceReleases.get(playerId);
+            if (deferred != null) {
+                loaded.releaseFailedHandoff(deferred, clock.instant());
+                deferredSourceReleases.remove(playerId, deferred);
+            }
             StaffSessionSnapshot session = loaded.active(playerId).orElse(null);
             if (session == null) {
                 finishInactiveRecovery(playerId, rankSnapshot, recoveryAttempt);
@@ -1108,6 +1264,7 @@ public final class StaffModeManager implements Listener {
                             playerId, session, loaded, result, "Staff handoff confirmation timed out");
                     return;
                 }
+                rememberVerifiedSource(player, session, transferId, result);
                 if (!submit(() -> completeBackendHandoff(
                         playerId, transferId, session, loaded, checksum, result))) {
                     sourceHandoffs.abort(playerId, transferId);
@@ -1123,6 +1280,22 @@ public final class StaffModeManager implements Listener {
             recoveryGate.retry(playerId);
             result.complete(false);
         });
+    }
+
+    private void rememberVerifiedSource(Player player, StaffSessionSnapshot session, UUID transferId,
+                                        CompletableFuture<Boolean> result) {
+        try {
+            StaffModeSourceReturn receipt = new StaffModeSourceReturn(player, session, transferId, clock.instant());
+            sourceReturns.put(session.staffId(), receipt);
+            result.whenComplete((detached, error) -> {
+                if (!Boolean.TRUE.equals(detached)) {
+                    sourceReturns.remove(session.staffId(), receipt);
+                }
+            });
+        } catch (RuntimeException exception) {
+            // Receipt capture is an optional recovery aid; never impede the verified source detach.
+            plugin.getLogger().log(Level.WARNING, "Failed-transfer Staff receipt unavailable", exception);
+        }
     }
 
     private void markBackendHandoffRecovery(
@@ -1215,6 +1388,7 @@ public final class StaffModeManager implements Listener {
     public void onQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
         UUID playerId = player.getUniqueId();
+        sourceReturns.remove(playerId);
         StaffSessionSnapshot appliedSession = active.get(playerId);
         StaffSessionSnapshot session = appliedSession != null
                 ? appliedSession

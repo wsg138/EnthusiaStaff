@@ -32,6 +32,23 @@ class PaperStaffModeHandoffHandlerTest {
     }
 
     @Test
+    void sourceReturnRequiresAnExactDetachedLeaseAndNeverFallsBackToFreshEntry() {
+        RecordingOperations operations = new RecordingOperations();
+        var handler = new PaperStaffModeHandoffHandler(new ObjectMapper(), operations);
+        String type = PaperStaffModeHandoffHandler.RETURN_SOURCE;
+        assertTrue(handler.handles(envelope(type, exitPayload())));
+        assertTrue(handler.handle(envelope(type, exitPayload())));
+        assertFalse(handler.handle(envelope(type, transferPayload())));
+        assertFalse(handler.handle(envelope(type, exitPayload().replace(SESSION.toString(), PLAYER.toString()))));
+        assertFalse(handler.handle(envelope(type, exitPayload().replace(":7,", ":7.5,"))));
+        assertFalse(handler.handle(envelope(type, exitPayload().replace(":7,", ":6,"))));
+        operations.accept = false;
+        assertFalse(handler.handle(envelope(type, exitPayload())));
+        assertFalse(operations.rolledBack.get());
+        assertFalse(operations.closed);
+    }
+
+    @Test
     void prepareAndRollbackUseTransferIdentity() {
         RecordingOperations operations = new RecordingOperations();
         PaperStaffModeHandoffHandler handler = new PaperStaffModeHandoffHandler(new ObjectMapper(), operations);
@@ -130,6 +147,12 @@ class PaperStaffModeHandoffHandlerTest {
             return closeFuture == null
                     ? CompletableFuture.completedFuture(accept && closed)
                     : closeFuture;
+        }
+
+        @Override
+        public CompletableFuture<Boolean> resumeSource(UUID playerId, UUID sessionId, long revision, UUID transferId) {
+            return CompletableFuture.completedFuture(accept && PLAYER.equals(playerId) && SESSION.equals(sessionId)
+                    && revision == REVISION && TRANSFER.equals(transferId));
         }
 
         @Override

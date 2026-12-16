@@ -44,7 +44,9 @@ class StaffModeHandoffIntentRegistryTest {
         assertTrue(registry.consume(PLAYER).isEmpty());
 
         assertTrue(registry.prepare(PLAYER, SECOND));
-        registry.cancel(PLAYER, SECOND);
+        assertFalse(registry.cancel(PLAYER, FIRST));
+        assertTrue(registry.cancel(PLAYER, SECOND));
+        assertFalse(registry.cancel(PLAYER, SECOND));
         assertTrue(registry.consume(PLAYER).isEmpty());
     }
 

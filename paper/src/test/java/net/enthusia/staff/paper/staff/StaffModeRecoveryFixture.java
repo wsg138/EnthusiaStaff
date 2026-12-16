@@ -60,6 +60,12 @@ final class StaffModeRecoveryFixture {
     boolean canPickupItems = true;
     boolean unrestricted;
     boolean moderator;
+    boolean online = true;
+    int experience;
+    int sourceReclaims;
+    int sourceReleases;
+    int recoveryReads;
+    StaffSessionSnapshot returnClaim;
     boolean allowFlight;
     boolean flying;
     GameMode gameMode = GameMode.SURVIVAL;
@@ -127,11 +133,27 @@ final class StaffModeRecoveryFixture {
     Object storeCall(Method method, Object[] args) {
         return switch (method.getName()) {
             case "active" -> {
+                recoveryReads++;
                 assertEquals(PLAYER_ID, args[0], "durable absence must be checked for the affected player");
                 if (failRead) {
                     throw new IllegalStateException("injected unavailable storage");
                 }
                 yield closed ? Optional.empty() : Optional.ofNullable(durableSession);
+            }
+            case "resumeFailedHandoff" -> {
+                assertFalse(entityOwned, "source reclaim must stay on the persistence worker");
+                assertSame(durableSession, args[0], "only the original source receipt may reclaim");
+                sourceReclaims++;
+                if (failRead) {
+                    throw new IllegalStateException("injected unavailable storage");
+                }
+                yield Optional.ofNullable(returnClaim);
+            }
+            case "releaseFailedHandoff" -> {
+                assertFalse(entityOwned, "return compensation must stay on the persistence worker");
+                assertSame(returnClaim, args[0]);
+                sourceReleases++;
+                yield true;
             }
             case "retireDetached" -> {
                 assertFalse(entityOwned, "detached closure must stay on the persistence worker");
@@ -169,6 +191,11 @@ final class StaffModeRecoveryFixture {
     Object playerCall(Method method, Object[] args) {
         return switch (method.getName()) {
             case "getUniqueId" -> PLAYER_ID;
+            case "isOnline" -> online;
+            case "isDead" -> false;
+            case "getLevel" -> 0;
+            case "getTotalExperience" -> experience;
+            case "getExp" -> 0.0f;
             case "hasPermission" -> (unrestricted && StaffModeManager.UNRESTRICTED_PERMISSION.equals(args[0]))
                     || (moderator && ("enthusiastaff.identity.mod".equals(args[0])
                             || StaffToolDefinition.SPECTATE.permission().equals(args[0])));
@@ -314,7 +341,14 @@ private static final class TaggedItem extends ItemStack {
 
 static final class QueuedWorkers extends AbstractExecutorService {
     final ArrayDeque<Runnable> queued = new ArrayDeque<>();
-    @Override public void execute(Runnable command) { queued.addLast(command); }
+    int rejectNext;
+    @Override public void execute(Runnable command) {
+        if (rejectNext > 0) {
+            rejectNext--;
+            throw new java.util.concurrent.RejectedExecutionException("synthetic Staff queue saturation");
+        }
+        queued.addLast(command);
+    }
     void runNext() { queued.removeFirst().run(); }
     @Override public void shutdown() { }
     @Override public List<Runnable> shutdownNow() { return List.of(); }

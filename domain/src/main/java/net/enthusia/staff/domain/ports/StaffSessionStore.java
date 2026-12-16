@@ -38,6 +38,16 @@ public interface StaffSessionStore {
         throw new UnsupportedOperationException("backend Staff Mode detach is not supported");
     }
 
+    /** Reclaim only the immediate, verified detach of this source snapshot. Never create/replace a snapshot. */
+    default Optional<StaffSessionSnapshot> resumeFailedHandoff(StaffSessionSnapshot source, Instant now) {
+        return Optional.empty();
+    }
+
+    /** Undo a return that lost its live entity before activation. Only the exact revision is eligible. */
+    default boolean releaseFailedHandoff(StaffSessionSnapshot returned, Instant now) {
+        return false;
+    }
+
     Optional<StaffSessionSnapshot> beginExit(UUID staffId, Instant now);
 
     /** Begins terminal recovery only for the exact already-restored detached lease. */

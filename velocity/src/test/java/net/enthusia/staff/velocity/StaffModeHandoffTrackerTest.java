@@ -12,6 +12,8 @@ class StaffModeHandoffTrackerTest {
     private static final UUID TRANSFER = UUID.fromString("22222222-2222-2222-2222-222222222222");
     private static final UUID OTHER = UUID.fromString("33333333-3333-3333-3333-333333333333");
     private static final Instant NOW = Instant.parse("2026-10-01T00:00:00Z");
+    private static final StaffModeHandoffTracker.SourceLease LEASE =
+            new StaffModeHandoffTracker.SourceLease(OTHER, 7, "a".repeat(64), () -> true);
     private static final String SMP = "SMP";
     private static final String HUB = "HUB";
 
@@ -19,8 +21,8 @@ class StaffModeHandoffTrackerTest {
     void oneTransferOwnsThePlayerUntilCompletion() {
         StaffModeHandoffTracker tracker = new StaffModeHandoffTracker();
 
-        assertTrue(tracker.begin(PLAYER, SMP, HUB, TRANSFER, NOW));
-        assertFalse(tracker.begin(PLAYER, SMP, "TEST", OTHER, NOW));
+        assertTrue(tracker.begin(PLAYER, SMP, HUB, TRANSFER, LEASE, NOW));
+        assertFalse(tracker.begin(PLAYER, SMP, "TEST", OTHER, LEASE, NOW));
         assertTrue(tracker.inProgress(PLAYER));
         assertFalse(tracker.completeReady(PLAYER, "TEST", "TEST"));
         assertTrue(tracker.completeReady(PLAYER, "hub", HUB));
@@ -30,7 +32,7 @@ class StaffModeHandoffTrackerTest {
     @Test
     void timeoutClaimIsTransferFencedAndOneShot() {
         StaffModeHandoffTracker tracker = new StaffModeHandoffTracker();
-        tracker.begin(PLAYER, SMP, HUB, TRANSFER, NOW);
+        tracker.begin(PLAYER, SMP, HUB, TRANSFER, LEASE, NOW);
 
         assertTrue(tracker.claimTimedOut(PLAYER, OTHER, NOW.plusSeconds(13)).isEmpty());
         assertTrue(tracker.claimTimedOut(PLAYER, TRANSFER, NOW.plusSeconds(11)).isEmpty());
@@ -41,7 +43,7 @@ class StaffModeHandoffTrackerTest {
     @Test
     void retryKeepsIdentityAndAdvancesAttempt() {
         StaffModeHandoffTracker tracker = new StaffModeHandoffTracker();
-        tracker.begin(PLAYER, SMP, HUB, TRANSFER, NOW);
+        tracker.begin(PLAYER, SMP, HUB, TRANSFER, LEASE, NOW);
         var first = tracker.claimTimedOut(PLAYER, TRANSFER, NOW.plusSeconds(12)).orElseThrow();
 
         tracker.retry(first, NOW.plusSeconds(12));
@@ -49,5 +51,6 @@ class StaffModeHandoffTrackerTest {
 
         assertTrue(second.retryCount() == 1);
         assertTrue(second.transferId().equals(TRANSFER));
+        assertTrue(second.lease().equals(LEASE));
     }
 }
