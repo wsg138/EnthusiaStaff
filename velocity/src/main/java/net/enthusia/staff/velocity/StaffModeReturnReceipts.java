@@ -8,6 +8,7 @@ import net.enthusia.staff.protocol.ProtocolEnvelope;
 
 /** A transport ACK alone can mean an older Paper recorded an unknown message, not that Staff Mode resumed. */
 final class StaffModeReturnReceipts {
+    private static final String RETURN_APPLIED = "STAFF_MODE_HANDOFF_RETURN_APPLIED";
     private final ConcurrentHashMap<String, Expectation> waiting = new ConcurrentHashMap<>();
 
     /** The request UUID binds the receipt to one RETURN, not just the same player or session. */
@@ -28,7 +29,7 @@ final class StaffModeReturnReceipts {
 
     /** Called only for authenticated Paper peers. Never grants authority or starts a handoff. */
     boolean accept(ProtocolEnvelope envelope) {
-        if (!"STAFF_MODE_HANDOFF_RETURN_APPLIED".equals(envelope.messageType())) {
+        if (!RETURN_APPLIED.equals(envelope.messageType())) {
             return false;
         }
         Expectation expected = waiting.get(envelope.payloadJson());

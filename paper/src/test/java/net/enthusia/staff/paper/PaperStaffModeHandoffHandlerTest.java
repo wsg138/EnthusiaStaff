@@ -22,6 +22,7 @@ class PaperStaffModeHandoffHandlerTest {
     private static final UUID SESSION = UUID.fromString("22222222-2222-2222-2222-222222222222");
     private static final UUID TRANSFER = UUID.fromString("33333333-3333-3333-3333-333333333333");
     private static final long REVISION = 7L;
+    private static final String RETURN_BACKEND = "TEMP";
 
     @Test
     void exitRequestPassesExpectedSessionFence() {
@@ -62,15 +63,15 @@ class PaperStaffModeHandoffHandlerTest {
         handler.bindReturnReceipt((type, payload) -> messages.add(type + ":" + payload));
         var request = envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, exitPayload());
         // Handoff control messages never use the generic durable inbox.
-        assertTrue(handler.handle(null, "TEMP", envelope(PaperStaffModeHandoffHandler.EXIT_REQUEST, exitPayload())));
+        assertTrue(handler.handle(null, RETURN_BACKEND, envelope(PaperStaffModeHandoffHandler.EXIT_REQUEST, exitPayload())));
         assertTrue(messages.isEmpty());
-        assertTrue(handler.handle(null, "TEMP", request));
+        assertTrue(handler.handle(null, RETURN_BACKEND, request));
         assertEquals(List.of("STAFF_MODE_HANDOFF_RETURN_APPLIED:" + request.messageId()), messages);
         ops.accept = false;
-        assertFalse(handler.handle(null, "TEMP", envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, exitPayload())));
-        assertFalse(handler.handle(null, "TEMP", envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, "{}")));
+        assertFalse(handler.handle(null, RETURN_BACKEND, envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, exitPayload())));
+        assertFalse(handler.handle(null, RETURN_BACKEND, envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, "{}")));
         ops.returnFuture = new ImmediateTimeoutFuture();
-        assertFalse(handler.handle(null, "TEMP", envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, exitPayload())));
+        assertFalse(handler.handle(null, RETURN_BACKEND, envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, exitPayload())));
         assertTrue(ops.returnFuture.isCancelled());
         assertEquals(1, messages.size());
     }
