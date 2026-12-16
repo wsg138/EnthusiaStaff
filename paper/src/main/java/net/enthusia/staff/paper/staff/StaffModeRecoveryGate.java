@@ -58,9 +58,13 @@ final class StaffModeRecoveryGate {
 
     // An attempt is an opaque identity capability; value equality must never grant ownership.
     @SuppressWarnings("PMD.CompareObjectsWithEquals")
+    static boolean sameAttempt(Object current, Object attempt) {
+        return attempt != null && current == attempt;
+    }
+
     boolean owns(UUID playerId, Object attempt) {
         synchronized (attemptLock) {
-            return attempt != null && attempts.get(playerId) == attempt && transitions.contains(playerId);
+            return sameAttempt(attempts.get(playerId), attempt) && transitions.contains(playerId);
         }
     }
 

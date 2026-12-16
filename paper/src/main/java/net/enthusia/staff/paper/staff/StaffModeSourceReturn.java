@@ -55,7 +55,12 @@ final class StaffModeSourceReturn {
         return returned != null && returned.state() == StaffSessionState.ACTIVE
                 && source.staffId().equals(returned.staffId()) && source.sessionId().equals(returned.sessionId())
                 && source.serverId().equals(returned.serverId()) && returned.revision() == source.revision() + 2
-                && source.schemaVersion() == returned.schemaVersion() && source.checksum().equals(returned.checksum())
+                && samePayload(returned);
+    }
+
+    private boolean samePayload(StaffSessionSnapshot returned) {
+        return source.schemaVersion() == returned.schemaVersion()
+                && source.checksum().equals(returned.checksum())
                 && Arrays.equals(source.snapshot(), returned.snapshot());
     }
 
