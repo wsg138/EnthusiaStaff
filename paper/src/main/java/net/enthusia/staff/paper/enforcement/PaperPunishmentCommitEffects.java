@@ -137,7 +137,7 @@ public final class PaperPunishmentCommitEffects implements AutoCloseable {
             boolean mutePermanent,
             java.time.Instant issuedAt
     ) {
-        if (!delivered.claim(caseId, player.getUniqueId(), java.time.Instant.now())) return;
+        if (!delivered.claim(caseId, player.getUniqueId(), issuedAt, java.time.Instant.now())) return;
         switch (effect) {
             case BAN -> player.kick(Component.text(
                     "You are banned. " + reason + " (case " + caseId + ')'
@@ -155,14 +155,23 @@ public final class PaperPunishmentCommitEffects implements AutoCloseable {
 
     static final class DeliveryClaims {
         private final java.util.Map<DeliveryKey, java.time.Instant> cases = new java.util.HashMap<>();
-        private record DeliveryKey(net.enthusia.staff.common.CaseId caseId, UUID playerId) { }
+        private record DeliveryKey(
+                net.enthusia.staff.common.CaseId caseId, UUID playerId, java.time.Instant issuedAt
+        ) { }
         private final Object lock = new Object();
 
         boolean claim(net.enthusia.staff.common.CaseId caseId, UUID playerId, java.time.Instant now) {
-            if (caseId == null || playerId == null || now == null) {
+            return claim(caseId, playerId, java.time.Instant.EPOCH, now);
+        }
+
+        boolean claim(net.enthusia.staff.common.CaseId caseId, UUID playerId,
+                java.time.Instant issuedAt, java.time.Instant now) {
+            if (caseId == null || playerId == null || issuedAt == null || now == null) {
                 throw new IllegalArgumentException("online punishment claim fields must be present");
             }
-            DeliveryKey key = new DeliveryKey(caseId, playerId);
+            // Multiple delivery attempts of the same action share a key, but a distinct
+            // authenticated relink/reactivation event gets a fresh issuedAt and online effect.
+            DeliveryKey key = new DeliveryKey(caseId, playerId, issuedAt);
             synchronized (lock) {
                 cases.entrySet().removeIf(entry -> entry.getValue().isBefore(now.minusSeconds(300)));
                 if (cases.containsKey(key) || cases.size() >= 10_000) return false;
