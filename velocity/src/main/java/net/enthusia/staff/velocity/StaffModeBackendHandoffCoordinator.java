@@ -131,7 +131,8 @@ final class StaffModeBackendHandoffCoordinator {
     boolean returnDetachedSource(
             StaffModeHandoffTracker.Pending pending,
             String current,
-            StaffSessionSnapshot detached
+            StaffSessionSnapshot detached,
+            StaffModeReturnReceipts receipts
     ) {
         Transport channel = transport.get();
         if (channel == null || !pending.canReturn(current, detached)) {
@@ -140,9 +141,11 @@ final class StaffModeBackendHandoffCoordinator {
         cancelDestination(channel, pending.playerId(), pending.transferId(), pending.destination());
         // Cancellation can block; never address a new connection for the same username/UUID.
         return pending.canReturn(current, detached)
-                && channel.send(pending.source(), UUID.randomUUID(), RETURN_SOURCE,
-                exitPayload(pending.playerId(), detached, pending.transferId()), CHANNEL_TIMEOUT)
-                == PersistentChannelServer.DeliveryStatus.ACKNOWLEDGED;
+                && receipts.sendAndConfirm(pending.source(), requestId ->
+                        channel.send(pending.source(), requestId, RETURN_SOURCE,
+                                exitPayload(pending.playerId(), detached, pending.transferId()), CHANNEL_TIMEOUT)
+                                == PersistentChannelServer.DeliveryStatus.ACKNOWLEDGED)
+                && pending.canReturn(current, detached);
     }
 
     Decision recoverFailedConnection(

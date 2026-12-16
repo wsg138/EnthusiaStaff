@@ -1,9 +1,13 @@
 package net.enthusia.staff.paper;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Clock;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -46,6 +50,29 @@ class PaperStaffModeHandoffHandlerTest {
         assertFalse(handler.handle(envelope(type, exitPayload())));
         assertFalse(operations.rolledBack.get());
         assertFalse(operations.closed);
+    }
+
+    @Test
+    void onlyAppliedSourceReturnReportsItsExactRequestBeforeAcknowledgement() {
+        var json = new ObjectMapper();
+        var ops = new RecordingOperations();
+        var handler = new PaperNetworkMessageHandler(json, Clock.systemUTC(), ignored -> { }, ignored -> true,
+                ignored -> { }, new PaperStaffModeHandoffHandler(json, ops));
+        var messages = new ArrayList<String>();
+        handler.bindReturnReceipt((type, payload) -> messages.add(type + ":" + payload));
+        var request = envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, exitPayload());
+        // Handoff control messages never use the generic durable inbox.
+        assertTrue(handler.handle(null, "TEMP", envelope(PaperStaffModeHandoffHandler.EXIT_REQUEST, exitPayload())));
+        assertTrue(messages.isEmpty());
+        assertTrue(handler.handle(null, "TEMP", request));
+        assertEquals(List.of("STAFF_MODE_HANDOFF_RETURN_APPLIED:" + request.messageId()), messages);
+        ops.accept = false;
+        assertFalse(handler.handle(null, "TEMP", envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, exitPayload())));
+        assertFalse(handler.handle(null, "TEMP", envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, "{}")));
+        ops.returnFuture = new ImmediateTimeoutFuture();
+        assertFalse(handler.handle(null, "TEMP", envelope(PaperStaffModeHandoffHandler.RETURN_SOURCE, exitPayload())));
+        assertTrue(ops.returnFuture.isCancelled());
+        assertEquals(1, messages.size());
     }
 
     @Test
@@ -131,6 +158,7 @@ class PaperStaffModeHandoffHandlerTest {
         private boolean accept = true;
         private boolean closed;
         private CompletableFuture<Boolean> closeFuture;
+        private CompletableFuture<Boolean> returnFuture;
         private final AtomicBoolean prepared = new AtomicBoolean();
         private final AtomicBoolean cancelled = new AtomicBoolean();
         private final AtomicBoolean rolledBack = new AtomicBoolean();
@@ -151,6 +179,9 @@ class PaperStaffModeHandoffHandlerTest {
 
         @Override
         public CompletableFuture<Boolean> resumeSource(UUID playerId, UUID sessionId, long revision, UUID transferId) {
+            if (returnFuture != null) {
+                return returnFuture;
+            }
             return CompletableFuture.completedFuture(accept && PLAYER.equals(playerId) && SESSION.equals(sessionId)
                     && revision == REVISION && TRANSFER.equals(transferId));
         }

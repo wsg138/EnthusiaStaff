@@ -6,6 +6,7 @@ import java.io.IOException;
 import java.time.Clock;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import net.enthusia.staff.domain.ports.NetworkOutboxStore;
@@ -28,6 +29,7 @@ final class PaperNetworkMessageHandler {
     private final Function<UUID, Boolean> reconcileFreeze;
     private final Consumer<net.enthusia.staff.domain.network.PunishmentCommitNotification> deliverPunishment;
     private final PaperStaffModeHandoffHandler staffModeHandoff;
+    private volatile BiConsumer<String, String> returnApplied = (type, requestId) -> { };
 
     PaperNetworkMessageHandler(ObjectMapper json, Clock clock, Consumer<UUID> invalidateSanctionCache) {
         this(json, clock, invalidateSanctionCache, PaperNetworkMessageHandler::reconcileFreeze);
@@ -67,9 +69,22 @@ final class PaperNetworkMessageHandler {
         this.staffModeHandoff = staffModeHandoff;
     }
 
+    void bindReturnReceipt(BiConsumer<String, String> listener) {
+        returnApplied = java.util.Objects.requireNonNull(listener, "listener");
+    }
+
+    private boolean handleHandoff(ProtocolEnvelope envelope) {
+        boolean applied = staffModeHandoff.handle(envelope);
+        if (applied && PaperStaffModeHandoffHandler.RETURN_SOURCE.equals(envelope.messageType())) {
+            // The channel sends its ordinary ACK only after this callback returns.
+            returnApplied.accept("STAFF_MODE_HANDOFF_RETURN_APPLIED", envelope.messageId().toString());
+        }
+        return applied;
+    }
+
     boolean handle(NetworkOutboxStore inbox, String backendId, ProtocolEnvelope envelope) {
         if (staffModeHandoff != null && staffModeHandoff.handles(envelope)) {
-            return staffModeHandoff.handle(envelope);
+            return handleHandoff(envelope);
         }
         var notification = punishmentNotification(envelope);
         UUID sanctionTarget = sanctionTarget(envelope);

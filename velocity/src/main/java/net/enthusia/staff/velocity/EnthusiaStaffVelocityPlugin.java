@@ -153,6 +153,7 @@ public final class EnthusiaStaffVelocityPlugin {
             new java.util.concurrent.ConcurrentHashMap<>();
     private final StaffModeReconnectCoordinator staffReconnects = new StaffModeReconnectCoordinator();
     private final StaffModeHandoffTracker staffHandoffs = new StaffModeHandoffTracker();
+    private final StaffModeReturnReceipts returnReceipts = new StaffModeReturnReceipts();
     private final StaffTransferSnapshotCache transferSnapshots =
             new StaffTransferSnapshotCache(Clock.systemUTC());
 
@@ -997,7 +998,7 @@ public final class EnthusiaStaffVelocityPlugin {
                         discordIngressRelay,
                         chatHealthRelay,
                         envelope -> {
-                            if (acceptTransferSnapshot(envelope)) {
+                            if (returnReceipts.accept(envelope) || acceptTransferSnapshot(envelope)) {
                                 return true;
                             }
                             if (networkVerifier.acceptReport(envelope) || acceptStaffModeReady(envelope)) {
@@ -1956,10 +1957,10 @@ public final class EnthusiaStaffVelocityPlugin {
         String message;
         if (durable.isPresent() && net.enthusia.staff.domain.staff.StaffSessionOwnership.detached(
                 durable.orElseThrow().serverId())) {
-            if (coordinator.returnDetachedSource(pending, current, durable.orElseThrow())) {
+            if (coordinator.returnDetachedSource(pending, current, durable.orElseThrow(), returnReceipts)) {
                 return; // The verified source already confirmed activation to its player.
             }
-            message = "Staff Mode hasn't resumed yet. Reconnect to recover your saved session.";
+            message = "Staff Mode recovery wasn't confirmed. If your tools are missing, reconnect.";
         } else if (current != null && current.equalsIgnoreCase(pending.source()) && durable.isEmpty()) {
             message = coordinator.recoverFailedConnection(
                     playerId, pending.source(), pending.destination(), pending.transferId()).message();

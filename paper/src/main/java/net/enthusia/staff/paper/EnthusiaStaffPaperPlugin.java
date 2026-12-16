@@ -1168,6 +1168,9 @@ public final class EnthusiaStaffPaperPlugin extends JavaPlugin {
             // source backend uploads its in-memory vanish/staff-mode snapshot to the proxy
             // over this channel without ever blocking the transfer on it.
             runtimeComponents.transferSnapshots().bindSender(started::send);
+            // Write the typed receipt before the generic ACK. Never wait for a reply on the channel reader.
+            messageHandler.bindReturnReceipt((type, requestId) ->
+                    started.send(UUID.randomUUID(), type, requestId, Duration.ofSeconds(2)));
             integrations.bindChatChannel(started);
             runtimeComponents.staffMode().setActiveSessionListener(session -> started.send(
                     UUID.randomUUID(),
