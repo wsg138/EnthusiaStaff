@@ -106,6 +106,35 @@ final class JdbcDiscordLinkRepository {
             Instant unlinkedAt,
             AccountLinkAudit audit
     ) {
+        return unlinkWithAudit(discordUserId, minecraftPlayerId, null, expectedRevision,
+                replacementMain, operationKey, unlinkedAt, audit);
+    }
+
+    VersionedLink unlinkExactWithAudit(
+            DiscordUserId discordUserId,
+            UUID minecraftPlayerId,
+            UUID expectedLinkId,
+            long expectedRevision,
+            Optional<MainMinecraftAccount> replacementMain,
+            String operationKey,
+            Instant unlinkedAt,
+            AccountLinkAudit audit
+    ) {
+        requirePresent(expectedLinkId, "expectedLinkId");
+        return unlinkWithAudit(discordUserId, minecraftPlayerId, expectedLinkId, expectedRevision,
+                replacementMain, operationKey, unlinkedAt, audit);
+    }
+
+    private VersionedLink unlinkWithAudit(
+            DiscordUserId discordUserId,
+            UUID minecraftPlayerId,
+            UUID expectedLinkId,
+            long expectedRevision,
+            Optional<MainMinecraftAccount> replacementMain,
+            String operationKey,
+            Instant unlinkedAt,
+            AccountLinkAudit audit
+    ) {
         validateUnlink(discordUserId, minecraftPlayerId, expectedRevision, replacementMain, operationKey, unlinkedAt);
         requirePresent(audit, "audit");
         return deadlockRetry.execute(
@@ -116,7 +145,7 @@ final class JdbcDiscordLinkRepository {
                         connection -> {
                             JdbcAccountLinkAuditStore.append(connection, audit);
                             return unlink(
-                                    connection, discordUserId, minecraftPlayerId, expectedRevision,
+                                    connection, discordUserId, minecraftPlayerId, expectedLinkId, expectedRevision,
                                     replacementMain, operationKey, unlinkedAt);
                         }
                 )
@@ -291,12 +320,27 @@ final class JdbcDiscordLinkRepository {
             String operationKey,
             Instant unlinkedAt
     ) throws SQLException {
+        return unlink(connection, discordUserId, minecraftPlayerId, null, expectedRevision,
+                replacementMain, operationKey, unlinkedAt);
+    }
+
+    private static VersionedLink unlink(
+            Connection connection,
+            DiscordUserId discordUserId,
+            UUID minecraftPlayerId,
+            UUID expectedLinkId,
+            long expectedRevision,
+            Optional<MainMinecraftAccount> replacementMain,
+            String operationKey,
+            Instant unlinkedAt
+    ) throws SQLException {
         VersionedLink operationReplay = linkByUnlinkOperation(connection, operationKey, true);
         if (operationReplay != null) {
-            return requireMatchingUnlinkReplay(operationReplay, discordUserId, minecraftPlayerId, expectedRevision);
+            return requireMatchingUnlinkReplay(
+                    operationReplay, discordUserId, minecraftPlayerId, expectedLinkId, expectedRevision);
         }
         VersionedLink current = requireCurrentUnlink(
-                connection, discordUserId, minecraftPlayerId, expectedRevision, unlinkedAt);
+                connection, discordUserId, minecraftPlayerId, expectedLinkId, expectedRevision, unlinkedAt);
         ModerationSubjectId sharedSubjectId = current.subjectId();
         prepareRemainingMain(connection, sharedSubjectId, minecraftPlayerId, replacementMain, unlinkedAt);
         closeLink(connection, current.linkId(), expectedRevision, operationKey, unlinkedAt);
@@ -309,12 +353,16 @@ final class JdbcDiscordLinkRepository {
             Connection connection,
             DiscordUserId discordUserId,
             UUID minecraftPlayerId,
+            UUID expectedLinkId,
             long expectedRevision,
             Instant unlinkedAt
     ) throws SQLException {
         VersionedLink current = currentLink(connection, minecraftPlayerId, true);
         if (current == null || !current.link().discordUserId().equals(discordUserId)) {
             throw new SQLException("No matching current Discord/Minecraft link exists");
+        }
+        if (expectedLinkId != null && !expectedLinkId.equals(current.linkId())) {
+            throw new SQLException("Discord link ID changed before unlink");
         }
         if (current.revision() != expectedRevision) {
             throw new SQLException("Discord link revision changed before unlink");
@@ -733,10 +781,12 @@ final class JdbcDiscordLinkRepository {
             VersionedLink stored,
             DiscordUserId discordUserId,
             UUID minecraftPlayerId,
+            UUID expectedLinkId,
             long expectedRevision
     ) throws SQLException {
         if (!discordUserId.equals(stored.link().discordUserId())
                 || !minecraftPlayerId.equals(stored.link().minecraftPlayerId())
+                || (expectedLinkId != null && !expectedLinkId.equals(stored.linkId()))
                 || stored.revision() != expectedRevision + 1) {
             throw new SQLException("Discord unlink operation key was reused for a different request");
         }

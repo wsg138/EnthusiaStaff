@@ -52,6 +52,7 @@ jobs:
             --tests net.enthusia.staff.integration.SanctionLifecycleIntegrationTest \
             --tests net.enthusia.staff.integration.CaseSanctionHierarchyIntegrationTest \
             --tests net.enthusia.staff.integration.DiscordInvestigationPersistenceIntegrationTest \
+            --tests net.enthusia.staff.integration.DiscordAccountUnlinkAtomicityV20IntegrationTest \
             --tests net.enthusia.staff.integration.DiscordReviewQueueReadIntegrationTest \
             --tests net.enthusia.staff.integration.StaffActionJournalRecoveryIntegrationTest \
             --tests net.enthusia.staff.integration.NetworkIdentityStoreFailureIntegrationTest \

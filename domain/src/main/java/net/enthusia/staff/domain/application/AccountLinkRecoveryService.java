@@ -129,6 +129,55 @@ public final class AccountLinkRecoveryService {
         return !unlinked.replayed();
     }
 
+    /**
+     * Confirms one exact link snapshot. A same-owner relink is a different link even if its
+     * revision has reset to the original value.
+     */
+    public boolean forceUnlink(
+            Actor actor,
+            DiscordUserId expectedDiscordUserId,
+            UUID minecraftPlayerId,
+            UUID expectedLinkId,
+            long expectedRevision,
+            String operationKey
+    ) {
+        authorize(actor);
+        validateOperationKey(operationKey);
+        require(expectedLinkId, "expectedLinkId");
+        if (expectedRevision < 0) {
+            throw new IllegalArgumentException("expectedRevision must not be negative");
+        }
+        AccountLinkAudit requestedAudit = auditRecord(
+                operationKey, actor, AccountLinkAuditAction.FORCE_UNLINK,
+                expectedDiscordUserId, minecraftPlayerId, FORCE_UNLINK_DETAIL, clock.instant());
+        Optional<MainMinecraftAccount> replacement = Optional.empty();
+        if (!isAuditReplay(requestedAudit)) {
+            VersionedLink current = identities.currentLink(minecraftPlayerId).orElseThrow(() ->
+                    new IllegalStateException("account-link snapshot changed; start a new request"));
+            if (!current.linkId().equals(expectedLinkId)
+                    || current.revision() != expectedRevision
+                    || !current.link().discordUserId().equals(expectedDiscordUserId)) {
+                throw new IllegalStateException("account-link snapshot changed; start a new request");
+            }
+            replacement = mainAccounts.replacementForUnlink(expectedDiscordUserId, minecraftPlayerId);
+        }
+        VersionedLink unlinked = identities.unlinkExactWithAudit(
+                expectedDiscordUserId,
+                minecraftPlayerId,
+                expectedLinkId,
+                expectedRevision,
+                replacement,
+                operationKey + ":unlink",
+                requestedAudit.createdAt(),
+                requestedAudit
+        );
+        requireNoCurrentLink(minecraftPlayerId);
+        if (!unlinked.replayed()) {
+            mainAccounts.evaluate(expectedDiscordUserId);
+        }
+        return !unlinked.replayed();
+    }
+
     public VersionedLink reassign(
             Actor actor,
             DiscordUserId newDiscordUserId,

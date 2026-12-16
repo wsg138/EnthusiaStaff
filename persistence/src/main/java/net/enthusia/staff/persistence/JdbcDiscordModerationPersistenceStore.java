@@ -136,6 +136,31 @@ public final class JdbcDiscordModerationPersistenceStore implements DiscordModer
     }
 
     @Override
+    public VersionedLink unlinkExactWithAudit(
+            DiscordUserId discordUserId,
+            UUID minecraftPlayerId,
+            UUID expectedLinkId,
+            long expectedRevision,
+            Optional<MainMinecraftAccount> replacementMain,
+            String operationKey,
+            Instant unlinkedAt,
+            AccountLinkAudit audit
+    ) {
+        VersionedLink stored = links.unlinkExactWithAudit(
+                discordUserId,
+                minecraftPlayerId,
+                expectedLinkId,
+                expectedRevision,
+                replacementMain,
+                operationKey,
+                unlinkedAt,
+                audit
+        );
+        verifyUnlinkReplay(stored, discordUserId, minecraftPlayerId, expectedRevision, operationKey);
+        return stored;
+    }
+
+    @Override
     public VersionedLink reassign(
             DiscordUserId newDiscordUserId,
             UUID minecraftPlayerId,
