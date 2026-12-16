@@ -109,6 +109,17 @@ final class PaperNetworkMessageHandlerTest {
         assertEquals(List.of("record:STAFF_CHAT"), actions);
     }
 
+    @Test
+    void genericInboxAcknowledgesUnknownReturnButCannotClaimItApplied() {
+        List<String> actions = new ArrayList<>();
+        var handler = new PaperNetworkMessageHandler(new ObjectMapper(),
+                Clock.fixed(NOW, ZoneOffset.UTC), ignored -> { });
+        handler.bindReturnReceipt((type, requestId) -> actions.add(type + ":" + requestId));
+
+        assertTrue(handler.handle(new RecordingInbox(actions), "TEMP", envelope("STAFF_MODE_HANDOFF_RETURN", "{}")));
+        assertEquals(List.of("record:STAFF_MODE_HANDOFF_RETURN"), actions);
+    }
+
     private ProtocolEnvelope envelope(String type, String payload) {
         return new ProtocolEnvelope(1, MESSAGE_ID, "velocity", type, NOW.toEpochMilli(), "nonce", payload, "mac");
     }

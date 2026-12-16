@@ -4,6 +4,10 @@ import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import net.enthusia.staff.domain.staff.StaffSessionOwnership;
+import net.enthusia.staff.domain.staff.StaffSessionSnapshot;
+import net.enthusia.staff.domain.staff.StaffSessionState;
 
 final class StaffModeHandoffTracker {
     static final long TIMEOUT_SECONDS = 12L;
@@ -15,6 +19,7 @@ final class StaffModeHandoffTracker {
             String source,
             String destination,
             UUID transferId,
+            SourceLease lease,
             Instant now
     ) {
         Pending created = new Pending(
@@ -22,6 +27,7 @@ final class StaffModeHandoffTracker {
                 source,
                 destination,
                 transferId,
+                lease,
                 0,
                 now.plusSeconds(TIMEOUT_SECONDS)
         );
@@ -58,6 +64,7 @@ final class StaffModeHandoffTracker {
                 previous.source(),
                 previous.destination(),
                 previous.transferId(),
+                previous.lease(),
                 previous.retryCount() + 1,
                 now.plusSeconds(TIMEOUT_SECONDS)
         ));
@@ -69,6 +76,7 @@ final class StaffModeHandoffTracker {
                 previous.source(),
                 previous.destination(),
                 previous.transferId(),
+                previous.lease(),
                 previous.retryCount(),
                 deadline
         ));
@@ -79,13 +87,31 @@ final class StaffModeHandoffTracker {
                 current.transferId().equals(transferId) ? null : current);
     }
 
+    // Keep a fence, not the potentially multi-megabyte inventory snapshot, across the timeout.
+    record SourceLease(UUID sessionId, long revision, String checksum, BooleanSupplier stillConnected) {
+        boolean matches(StaffSessionSnapshot detached) {
+            return StaffSessionOwnership.detached(detached.serverId())
+                    && detached.state() == StaffSessionState.ACTIVE
+                    && sessionId.equals(detached.sessionId())
+                    && revision + 1 == detached.revision()
+                    && checksum.equals(detached.checksum());
+        }
+    }
+
     record Pending(
             UUID playerId,
             String source,
             String destination,
             UUID transferId,
+            SourceLease lease,
             int retryCount,
             Instant deadline
     ) {
+        boolean canReturn(String current, StaffSessionSnapshot detached) {
+            return source.equalsIgnoreCase(current)
+                    && playerId.equals(detached.staffId())
+                    && lease.matches(detached)
+                    && lease.stillConnected().getAsBoolean();
+        }
     }
 }

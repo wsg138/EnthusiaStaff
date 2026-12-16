@@ -153,6 +153,7 @@ public final class EnthusiaStaffVelocityPlugin {
             new java.util.concurrent.ConcurrentHashMap<>();
     private final StaffModeReconnectCoordinator staffReconnects = new StaffModeReconnectCoordinator();
     private final StaffModeHandoffTracker staffHandoffs = new StaffModeHandoffTracker();
+    private final StaffModeReturnReceipts returnReceipts = new StaffModeReturnReceipts();
     private final StaffTransferSnapshotCache transferSnapshots =
             new StaffTransferSnapshotCache(Clock.systemUTC());
 
@@ -997,7 +998,7 @@ public final class EnthusiaStaffVelocityPlugin {
                         discordIngressRelay,
                         chatHealthRelay,
                         envelope -> {
-                            if (acceptTransferSnapshot(envelope)) {
+                            if (returnReceipts.accept(envelope) || acceptTransferSnapshot(envelope)) {
                                 return true;
                             }
                             if (networkVerifier.acceptReport(envelope) || acceptStaffModeReady(envelope)) {
@@ -1708,7 +1709,10 @@ public final class EnthusiaStaffVelocityPlugin {
 
         UUID playerId = event.getPlayer().getUniqueId();
         UUID transferId = UUID.randomUUID();
-        if (!staffHandoffs.begin(playerId, current, requested, transferId, Clock.systemUTC().instant())) {
+        var connection = new java.lang.ref.WeakReference<>(event.getPlayer().getCurrentServer().orElse(null));
+        var lease = new StaffModeHandoffTracker.SourceLease(session.sessionId(), session.revision(), session.checksum(),
+                () -> proxy.getPlayer(playerId).flatMap(Player::getCurrentServer).filter(connection::refersTo).isPresent());
+        if (!staffHandoffs.begin(playerId, current, requested, transferId, lease, Clock.systemUTC().instant())) {
             return;
         }
 
@@ -1721,9 +1725,8 @@ public final class EnthusiaStaffVelocityPlugin {
                     transferId,
                     transferSnapshots::take
             );
-            scheduleStaffHandoffTimeout(playerId, transferId);
         } catch (RuntimeException exception) {
-            staffHandoffs.clear(playerId, transferId);
+            // EXIT may have committed before PREPARE failed. Do not lose the source return fence.
             logger.warn(
                     "Staff Mode optimized handoff failed; allowing {} to switch {} -> {} and using lifecycle recovery",
                     playerId,
@@ -1731,6 +1734,12 @@ public final class EnthusiaStaffVelocityPlugin {
                     requested,
                     exception
             );
+        }
+        try {
+            scheduleStaffHandoffTimeout(playerId, transferId);
+        } catch (RuntimeException exception) {
+            staffHandoffs.clear(playerId, transferId);
+            logger.warn("Staff Mode handoff recovery timer unavailable for {}", playerId, exception);
         }
     }
 
@@ -1946,7 +1955,13 @@ public final class EnthusiaStaffVelocityPlugin {
             StaffModeBackendHandoffCoordinator coordinator
     ) {
         String message;
-        if (current != null && current.equalsIgnoreCase(pending.source()) && durable.isEmpty()) {
+        if (durable.isPresent() && net.enthusia.staff.domain.staff.StaffSessionOwnership.detached(
+                durable.orElseThrow().serverId())) {
+            if (coordinator.returnDetachedSource(pending, current, durable.orElseThrow(), returnReceipts)) {
+                return; // The verified source already confirmed activation to its player.
+            }
+            message = "Staff Mode recovery wasn't confirmed. If your tools are missing, reconnect.";
+        } else if (current != null && current.equalsIgnoreCase(pending.source()) && durable.isEmpty()) {
             message = coordinator.recoverFailedConnection(
                     playerId, pending.source(), pending.destination(), pending.transferId()).message();
         } else {

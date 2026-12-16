@@ -157,6 +157,154 @@ class StaffSessionShutdownRecoveryIntegrationTest extends PunishmentRequestMaria
     }
 
     @Test
+    void failedTransferOnlyChangesOwnerOnceAndPreservesTheExactSourceSnapshot() throws Exception {
+        try (MariaDbRuntime runtime = MariaDb.initialize(databaseConfig())) {
+            StaffSessionStore store = runtime.staffSessionStore();
+            UUID id = identifier("source-failed-return");
+            StaffSessionSnapshot source = beginInspection(runtime, id);
+            assertTrue(store.resumeFailedHandoff(source, NOW).isEmpty());
+            StaffSessionSnapshot detached = detachFromSource(store, source);
+            StaffSessionSnapshot resumed = store.resumeFailedHandoff(source, NOW.plusSeconds(2)).orElseThrow();
+            assertEquals(detached.revision() + 1, resumed.revision());
+            assertEquals(source.serverId(), resumed.serverId());
+            assertEquals(source.sessionId(), resumed.sessionId());
+            assertEquals(source.startedAt(), resumed.startedAt());
+            assertEquals(source.checksum(), resumed.checksum());
+            assertArrayEquals(source.snapshot(), resumed.snapshot());
+            assertTrue(store.resumeFailedHandoff(source, NOW.plusSeconds(3)).isEmpty());
+            assertFalse(store.releaseFailedHandoff(source, NOW.plusSeconds(3)));
+            assertEquals(resumed.revision(), store.inspect(id).orElseThrow().revision());
+            StaffSessionSnapshot exit = store.beginExit(id, NOW.plusSeconds(4)).orElseThrow();
+            assertTrue(store.completeExit(exit.sessionId(), source.checksum(), NOW.plusSeconds(5)));
+            assertTrue(store.resumeFailedHandoff(source, NOW.plusSeconds(6)).isEmpty());
+            assertTrue(store.active(id).isEmpty());
+        }
+    }
+
+    @Test
+    void disconnectCompensationCannotTouchALaterLeaseOrReopenAClosedSession() {
+        try (MariaDbRuntime runtime = MariaDb.initialize(databaseConfig())) {
+            StaffSessionStore store = runtime.staffSessionStore();
+            UUID id = identifier("source-failed-compensation");
+            StaffSessionSnapshot source = begin(runtime, id, OTHER_SERVER, 13);
+            detachFromSource(store, source);
+            StaffSessionSnapshot claimed = store.resumeFailedHandoff(source, NOW.plusSeconds(2)).orElseThrow();
+            assertThrows(ModerationPersistenceException.class,
+                    () -> store.begin(id, SCOPED_SERVER, 1, "b".repeat(64), new byte[]{42}, NOW.plusSeconds(2)));
+            assertTrue(store.releaseFailedHandoff(claimed, NOW.plusSeconds(3)));
+            StaffSessionSnapshot restored = store.active(id).orElseThrow();
+            assertEquals(StaffSessionOwnership.DETACHED_SERVER_ID, restored.serverId());
+            assertArrayEquals(source.snapshot(), restored.snapshot());
+            assertFalse(store.releaseFailedHandoff(claimed, NOW.plusSeconds(3)));
+            assertTrue(store.resumeFailedHandoff(source, NOW.plusSeconds(4)).isEmpty());
+            StaffSessionSnapshot newer = store.begin(id, SCOPED_SERVER, 1, "b".repeat(64),
+                    new byte[]{42}, NOW.plusSeconds(4));
+            assertFalse(store.releaseFailedHandoff(claimed, NOW.plusSeconds(5)));
+            assertTrue(store.resumeFailedHandoff(source, NOW.plusSeconds(5)).isEmpty());
+            assertEquals(newer.revision(), store.active(id).orElseThrow().revision());
+            assertArrayEquals(newer.snapshot(), store.active(id).orElseThrow().snapshot());
+        }
+    }
+
+    @Test
+    void revisedOrChangedDetachedDataRejectsAStaleSourceReturn() throws Exception {
+        try (MariaDbRuntime runtime = MariaDb.initialize(databaseConfig())) {
+            StaffSessionStore store = runtime.staffSessionStore();
+            UUID id = identifier("source-failed-return-cas");
+            StaffSessionSnapshot source = begin(runtime, id, OTHER_SERVER, 14);
+            StaffSessionSnapshot detached = detachFromSource(store, source);
+            assertTrue(store.setVanish(id, true, NOW.plusSeconds(2)));
+            assertTrue(store.resumeFailedHandoff(source, NOW.plusSeconds(3)).isEmpty());
+            StaffSessionSnapshot unchanged = store.active(id).orElseThrow();
+            assertEquals(detached.revision() + 1, unchanged.revision());
+            assertEquals(StaffSessionOwnership.DETACHED_SERVER_ID, unchanged.serverId());
+            assertTrue(unchanged.vanishActive());
+
+            UUID other = identifier("source-failed-return-corrupt");
+            StaffSessionSnapshot original = beginInspection(runtime, other);
+            detachFromSource(store, original);
+            try (Connection connection = connection(); PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE staff_state_snapshots SET snapshot_blob = ? WHERE session_id = ?")) {
+                statement.setBytes(1, new byte[]{6, 7});
+                statement.setBytes(2, uuidBytes(original.sessionId()));
+                assertEquals(1, statement.executeUpdate());
+            }
+            assertTrue(store.resumeFailedHandoff(original, NOW.plusSeconds(2)).isEmpty());
+            assertEquals(StaffSessionOwnership.DETACHED_SERVER_ID, store.active(other).orElseThrow().serverId());
+        }
+    }
+
+    @Test
+    void destinationAndSourceContendersCannotBothClaimTheSameDetachedLease() throws Exception {
+        try (MariaDbRuntime runtime = MariaDb.initialize(databaseConfig());
+             var workers = java.util.concurrent.Executors.newFixedThreadPool(2)) {
+            StaffSessionStore store = runtime.staffSessionStore();
+            UUID id = identifier("failed-transfer-ownership-race");
+            StaffSessionSnapshot source = begin(runtime, id, OTHER_SERVER, 10);
+            StaffSessionSnapshot detached = detachFromSource(store, source);
+            var gate = new java.util.concurrent.CyclicBarrier(2);
+            var returning = workers.submit(() -> {
+                gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                return store.resumeFailedHandoff(source, NOW.plusSeconds(2));
+            });
+            var arriving = workers.submit(() -> {
+                gate.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                try {
+                    return store.begin(id, SCOPED_SERVER, 1, "c".repeat(64),
+                            new byte[]{22}, NOW.plusSeconds(2)).serverId().equals(SCOPED_SERVER);
+                } catch (ModerationPersistenceException conflict) {
+                    assertTrue(conflict.getCause().getMessage().contains("ownership conflict"));
+                    return false;
+                }
+            });
+            var returned = returning.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            boolean destinationWon = arriving.get(10, java.util.concurrent.TimeUnit.SECONDS);
+            assertTrue(destinationWon ^ returned.isPresent(), "exactly one backend may own this lease");
+            StaffSessionSnapshot winner = store.active(id).orElseThrow();
+            assertEquals(detached.revision() + 1, winner.revision());
+            assertEquals(destinationWon ? SCOPED_SERVER : OTHER_SERVER, winner.serverId());
+            assertArrayEquals(destinationWon ? new byte[]{22} : source.snapshot(), winner.snapshot());
+            assertTrue(store.resumeFailedHandoff(source, NOW.plusSeconds(3)).isEmpty());
+        }
+    }
+
+    @Test
+    void failedHandoffAuditErrorRollsBackTheOwnerChange() throws Exception {
+        try (MariaDbRuntime runtime = MariaDb.initialize(databaseConfig())) {
+            StaffSessionStore store = runtime.staffSessionStore();
+            UUID id = identifier("source-failed-return-transaction");
+            StaffSessionSnapshot source = begin(runtime, id, OTHER_SERVER, 15);
+            StaffSessionSnapshot detached = detachFromSource(store, source);
+            try (Connection connection = connection(); Statement statement = connection.createStatement()) {
+                statement.execute("""
+                        CREATE TRIGGER test_failed_return
+                        BEFORE INSERT ON audit_events FOR EACH ROW
+                        BEGIN
+                            IF NEW.event_type = 'STAFF_MODE_BACKEND_ATTACHED' THEN
+                                SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'forced source return rollback';
+                            END IF;
+                        END
+                        """);
+                try {
+                    assertThrows(ModerationPersistenceException.class,
+                            () -> store.resumeFailedHandoff(source, NOW.plusSeconds(2)));
+                    StaffSessionSnapshot retained = store.active(id).orElseThrow();
+                    assertEquals(detached.revision(), retained.revision());
+                    assertEquals(detached.serverId(), retained.serverId());
+                    assertArrayEquals(detached.snapshot(), retained.snapshot());
+                } finally {
+                    statement.execute("DROP TRIGGER IF EXISTS test_failed_return");
+                }
+            }
+        }
+    }
+
+    private static StaffSessionSnapshot detachFromSource(StaffSessionStore store, StaffSessionSnapshot source) {
+        return store.detach(source.staffId(), source.sessionId(), source.revision(), source.serverId(),
+                source.checksum(), NOW.plusSeconds(1)).orElseThrow();
+    }
+
+    @Test
     void detachedNetworkSessionRebindsWithDestinationLocalSnapshot() {
         UUID staffId = identifier("staff-detach-rebind");
         byte[] destinationSnapshot = new byte[]{9};
@@ -219,6 +367,10 @@ class StaffSessionShutdownRecoveryIntegrationTest extends PunishmentRequestMaria
 
             assertEquals(StaffSessionOwnership.DETACHED_SERVER_ID, detached.serverId());
             assertEquals(StaffSessionState.ACTIVE, detached.state());
+            assertTrue(detached.vanishActive());
+            // Detach tolerates a vanish bump, but an older proxy return cannot take that newer lease.
+            assertTrue(store.resumeFailedHandoff(source, NOW.plusSeconds(3)).isEmpty());
+            assertEquals(detached.revision(), store.active(staffId).orElseThrow().revision());
         }
     }
 

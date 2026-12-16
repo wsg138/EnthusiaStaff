@@ -43,12 +43,12 @@ final class StaffModeHandoffIntentRegistry {
         return Optional.of(intent.transferId());
     }
 
-    void cancel(UUID playerId, UUID transferId) {
+    boolean cancel(UUID playerId, UUID transferId) {
         if (playerId == null || transferId == null) {
-            return;
+            return false;
         }
-        intents.computeIfPresent(playerId, (ignored, existing) ->
-                existing.transferId().equals(transferId) ? null : existing);
+        Intent current = intents.get(playerId);
+        return current != null && current.transferId().equals(transferId) && intents.remove(playerId, current);
     }
 
     private record Intent(UUID transferId, Instant expiresAt) {

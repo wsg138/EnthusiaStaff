@@ -18,6 +18,14 @@ class StaffModeRecoveryGateTest {
     private static final UUID PLAYER_ID = UUID.fromString("72000000-0000-0000-0000-000000000001");
 
     @Test
+    void onlyTheExactAttemptCanSettleAClaimEvenWhenTokensCompareEqual() {
+        UUID equalButDistinct = UUID.fromString(PLAYER_ID.toString());
+        assertTrue(StaffModeRecoveryGate.sameAttempt(PLAYER_ID, PLAYER_ID));
+        assertFalse(StaffModeRecoveryGate.sameAttempt(PLAYER_ID, equalButDistinct));
+        assertFalse(StaffModeRecoveryGate.sameAttempt(null, null));
+    }
+
+    @Test
     void retryableHoldIsDistinctFromAnOwnedInFlightAttempt() {
         StaffModeRecoveryGate gate = new StaffModeRecoveryGate(ConcurrentHashMap.newKeySet());
         Object first = gate.beginAttempt(PLAYER_ID);

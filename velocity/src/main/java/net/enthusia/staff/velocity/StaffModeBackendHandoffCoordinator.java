@@ -13,6 +13,7 @@ import net.enthusia.staff.protocol.PersistentChannelServer;
 import net.enthusia.staff.protocol.TransferSnapshotMessages;
 
 final class StaffModeBackendHandoffCoordinator {
+    static final String RETURN_SOURCE = "STAFF_MODE_HANDOFF_RETURN";
     static final String EXIT_REQUEST = "STAFF_MODE_HANDOFF_EXIT";
     static final String PREPARE_RESUME = "STAFF_MODE_HANDOFF_PREPARE";
     static final String ROLLBACK_RESUME = "STAFF_MODE_HANDOFF_ROLLBACK";
@@ -125,6 +126,26 @@ final class StaffModeBackendHandoffCoordinator {
         Optional<StaffTransferSnapshot> snapshot = snapshotTake.apply(playerId, transferId);
         prepareDestination(channel, playerId, transferId, requested, snapshot);
         return Decision.allow();
+    }
+
+    boolean returnDetachedSource(
+            StaffModeHandoffTracker.Pending pending,
+            String current,
+            StaffSessionSnapshot detached,
+            StaffModeReturnReceipts receipts
+    ) {
+        Transport channel = transport.get();
+        if (channel == null || !pending.canReturn(current, detached)) {
+            return false;
+        }
+        cancelDestination(channel, pending.playerId(), pending.transferId(), pending.destination());
+        // Cancellation can block; never address a new connection for the same username/UUID.
+        return pending.canReturn(current, detached)
+                && receipts.sendAndConfirm(pending.source(), requestId ->
+                        channel.send(pending.source(), requestId, RETURN_SOURCE,
+                                exitPayload(pending.playerId(), detached, pending.transferId()), CHANNEL_TIMEOUT)
+                                == PersistentChannelServer.DeliveryStatus.ACKNOWLEDGED)
+                && pending.canReturn(current, detached);
     }
 
     Decision recoverFailedConnection(

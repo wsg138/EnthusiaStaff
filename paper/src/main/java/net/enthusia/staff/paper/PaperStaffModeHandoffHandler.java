@@ -15,6 +15,7 @@ import net.enthusia.staff.protocol.ProtocolEnvelope;
 import net.enthusia.staff.protocol.TransferSnapshotMessages;
 
 final class PaperStaffModeHandoffHandler {
+    static final String RETURN_SOURCE = "STAFF_MODE_HANDOFF_RETURN";
     static final String EXIT_REQUEST = "STAFF_MODE_HANDOFF_EXIT";
     static final String PREPARE_RESUME = "STAFF_MODE_HANDOFF_PREPARE";
     static final String ROLLBACK_RESUME = "STAFF_MODE_HANDOFF_ROLLBACK";
@@ -42,6 +43,8 @@ final class PaperStaffModeHandoffHandler {
 
     interface Operations {
         CompletableFuture<Boolean> close(UUID playerId, UUID sessionId, long revision, UUID transferId);
+
+        CompletableFuture<Boolean> resumeSource(UUID playerId, UUID sessionId, long revision, UUID transferId);
 
         boolean abortSource(UUID playerId, UUID transferId);
 
@@ -98,6 +101,11 @@ final class PaperStaffModeHandoffHandler {
             }
 
             @Override
+            public CompletableFuture<Boolean> resumeSource(UUID playerId, UUID sessionId, long revision, UUID transferId) {
+                return manager.resumeFailedHandoff(playerId, sessionId, revision, transferId);
+            }
+
+            @Override
             public boolean abortSource(UUID playerId, UUID transferId) {
                 return manager.abortBackendHandoffSource(playerId, transferId);
             }
@@ -121,7 +129,7 @@ final class PaperStaffModeHandoffHandler {
 
     boolean handles(ProtocolEnvelope envelope) {
         return switch (envelope.messageType()) {
-            case EXIT_REQUEST, PREPARE_RESUME, ROLLBACK_RESUME, CANCEL_RESUME, ABORT_SOURCE -> true;
+            case EXIT_REQUEST, PREPARE_RESUME, ROLLBACK_RESUME, CANCEL_RESUME, ABORT_SOURCE, RETURN_SOURCE -> true;
             default -> false;
         };
     }
@@ -131,6 +139,7 @@ final class PaperStaffModeHandoffHandler {
             JsonNode payload = json.readTree(envelope.payloadJson());
             return switch (envelope.messageType()) {
                 case EXIT_REQUEST -> handleExitRequest(payload);
+                case RETURN_SOURCE -> handleSourceReturn(payload);
                 case ABORT_SOURCE -> operations.abortSource(
                         uuid(payload, PLAYER_ID_FIELD), uuid(payload, TRANSFER_ID_FIELD));
                 case PREPARE_RESUME -> handlePrepareResume(payload);
@@ -142,6 +151,14 @@ final class PaperStaffModeHandoffHandler {
         } catch (IOException | IllegalArgumentException exception) {
             return false;
         }
+    }
+
+    private boolean handleSourceReturn(JsonNode payload) {
+        UUID playerId = uuid(payload, PLAYER_ID_FIELD);
+        JsonNode revision = payload.path("revision");
+        return revision.isIntegralNumber() && revision.canConvertToLong() && revision.longValue() > 0
+                && await(operations.resumeSource(playerId, uuid(payload, SESSION_ID_FIELD),
+                revision.longValue(), uuid(payload, TRANSFER_ID_FIELD)));
     }
 
     private boolean handleExitRequest(JsonNode payload) {

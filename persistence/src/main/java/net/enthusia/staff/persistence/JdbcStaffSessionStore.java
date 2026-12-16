@@ -317,6 +317,95 @@ public final class JdbcStaffSessionStore implements StaffSessionStore {
     }
 
     @Override
+    public Optional<StaffSessionSnapshot> resumeFailedHandoff(StaffSessionSnapshot source, Instant now) {
+        return moveFailedHandoff(source, true, now);
+    }
+
+    @Override
+    public boolean releaseFailedHandoff(StaffSessionSnapshot returned, Instant now) {
+        return moveFailedHandoff(returned, false, now).isPresent();
+    }
+
+    private Optional<StaffSessionSnapshot> moveFailedHandoff(
+            StaffSessionSnapshot source, boolean resume, Instant now
+    ) {
+        validateReturnSource(source, now);
+        try (Connection connection = dataSource.getConnection()) {
+            connection.setAutoCommit(false);
+            try {
+                return moveFailedHandoffTransaction(connection, source, resume, now);
+            } catch (SQLException | RuntimeException exception) {
+                rollback(connection, exception);
+                throw exception;
+            }
+        } catch (SQLException exception) {
+            throw new ModerationPersistenceException("Unable to reconcile failed Staff Mode transfer", exception);
+        }
+    }
+
+    private static void validateReturnSource(StaffSessionSnapshot source, Instant now) {
+        if (source == null || now == null || source.state() != StaffSessionState.ACTIVE
+                || StaffSessionOwnership.detached(source.serverId())
+                || !source.serverId().matches("[A-Za-z0-9_-]{1,64}")) {
+            throw new IllegalArgumentException("an active source Staff Mode lease is required");
+        }
+    }
+
+    private static Optional<StaffSessionSnapshot> moveFailedHandoffTransaction(
+            Connection connection, StaffSessionSnapshot source, boolean resume, Instant now
+    ) throws SQLException {
+        StaffSessionSnapshot current = active(connection, source.staffId(), true);
+        if (!matchesFailedHandoff(current, source, resume)) {
+            connection.rollback();
+            return Optional.empty();
+        }
+        String target = resume ? source.serverId() : StaffSessionOwnership.DETACHED_SERVER_ID;
+        moveVerifiedOwner(connection, current, target);
+        insertAudit(connection, source.staffId(), source.sessionId(),
+                resume ? "STAFF_MODE_BACKEND_ATTACHED" : "STAFF_MODE_BACKEND_DETACHED",
+                resume ? "Failed transfer; retained original snapshot on " + target
+                        : "Failed transfer; released unapplied return to " + source.serverId(), now);
+        StaffSessionSnapshot moved = active(connection, source.staffId(), true);
+        if (!ownedActiveSession(moved, source.sessionId(), target)
+                || moved.revision() != current.revision() + 1) {
+            throw new SQLException("Staff Mode failed-transfer ownership change was not confirmed");
+        }
+        connection.commit();
+        return Optional.of(moved);
+    }
+
+    private static boolean matchesFailedHandoff(
+            StaffSessionSnapshot current, StaffSessionSnapshot source, boolean resume
+    ) {
+        String owner = resume ? StaffSessionOwnership.DETACHED_SERVER_ID : source.serverId();
+        long revision = resume ? source.revision() + 1 : source.revision();
+        return ownedActiveSession(current, source.sessionId(), owner)
+                && current.staffId().equals(source.staffId())
+                && current.revision() == revision
+                && current.schemaVersion() == source.schemaVersion()
+                && current.checksum().equals(source.checksum())
+                && java.util.Arrays.equals(current.snapshot(), source.snapshot());
+    }
+
+    private static void moveVerifiedOwner(
+            Connection connection, StaffSessionSnapshot current, String target
+    ) throws SQLException {
+        try (PreparedStatement update = connection.prepareStatement("""
+                UPDATE staff_sessions SET server_id = ?, revision = revision + 1
+                WHERE session_id = ? AND staff_id = ? AND server_id = ? AND state = 'ACTIVE' AND revision = ?
+                """)) {
+            update.setString(1, target);
+            update.setBytes(2, UuidBytes.toBytes(current.sessionId()));
+            update.setBytes(3, UuidBytes.toBytes(current.staffId()));
+            update.setString(4, current.serverId());
+            update.setLong(5, current.revision());
+            if (update.executeUpdate() != SINGLE_ROW_UPDATE) {
+                throw new SQLException("Staff Mode failed-transfer lease changed before owner update");
+            }
+        }
+    }
+
+    @Override
     public Optional<StaffSessionSnapshot> beginExit(UUID staffId, Instant now) {
         if (staffId == null || now == null) {
             throw new IllegalArgumentException("staff and current time are required");
@@ -802,7 +891,7 @@ public final class JdbcStaffSessionStore implements StaffSessionStore {
                 .replace("\r", "\\r").replace("\n", "\\n");
     }
 
-    private static void rollback(Connection connection, SQLException original) {
+    private static void rollback(Connection connection, Exception original) {
         try {
             connection.rollback();
         } catch (SQLException rollbackFailure) {
