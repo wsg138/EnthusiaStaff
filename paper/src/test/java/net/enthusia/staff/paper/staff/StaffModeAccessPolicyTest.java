@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import net.enthusia.staff.domain.auth.StaffRank;
 import org.bukkit.GameMode;
 import org.bukkit.event.inventory.ClickType;
+import org.bukkit.event.inventory.InventoryAction;
 import org.junit.jupiter.api.Test;
 
 class StaffModeAccessPolicyTest {
@@ -27,19 +28,83 @@ class StaffModeAccessPolicyTest {
     }
 
     @Test
-    void creativeItemGainBlockedForEveryRankWhileOnDuty() {
-        // Regression: a staff-mode player in creative could create an item straight
-        // into the offhand slot from the creative menu and drop it into the world,
-        // even though the exit restore wipes the on-duty inventory. Creative gains
-        // are denied at every rank; only unrestricted identities keep them.
-        for (StaffRank rank : StaffRank.values()) {
+    void creativeItemGainAllowedForAdminAndAboveOnly() {
+        // Lincoln's policy (Dec 18, 2026), revised from the original blanket block:
+        // Admin and above (the creative-on-duty ranks: Developer, Admin, Founder)
+        // keep creative gains in staff mode; everyone below is denied. Gained items
+        // are tagged staff-creative and contained separately. Unrestricted
+        // identities bypass the rank gate.
+        for (StaffRank rank : new StaffRank[] {
+                StaffRank.DEVELOPER, StaffRank.ADMIN, StaffRank.FOUNDER}) {
+            assertTrue(StaffModeAccessPolicy.allowsCreativeItemGain(rank),
+                    "expected creative gain allowed for " + rank);
+            assertFalse(StaffModeAccessPolicy.blocksCreativeItemGain(rank, false),
+                    "expected creative gain not blocked for " + rank);
+        }
+        for (StaffRank rank : new StaffRank[] {
+                StaffRank.HELPER, StaffRank.MOD, StaffRank.SYSTEM}) {
+            assertFalse(StaffModeAccessPolicy.allowsCreativeItemGain(rank),
+                    "expected creative gain not allowed for " + rank);
             assertTrue(StaffModeAccessPolicy.blocksCreativeItemGain(rank, false),
                     "expected creative gain blocked for " + rank);
+        }
+        assertFalse(StaffModeAccessPolicy.allowsCreativeItemGain(null));
+        assertTrue(StaffModeAccessPolicy.blocksCreativeItemGain(null, false));
+        for (StaffRank rank : StaffRank.values()) {
             assertFalse(StaffModeAccessPolicy.blocksCreativeItemGain(rank, true),
                     "expected creative gain allowed for unrestricted " + rank);
         }
-        assertTrue(StaffModeAccessPolicy.blocksCreativeItemGain(null, false));
         assertFalse(StaffModeAccessPolicy.blocksCreativeItemGain(null, true));
+    }
+
+    @Test
+    void selfDropPickupAllowedForAdminAndAboveOnly() {
+        // Lincoln's policy: while on duty, Admin and above may pick up only items
+        // they dropped themselves. The gate names the same rank set as creative
+        // gains; ranks below keep the pre-existing inventory-move policy.
+        for (StaffRank rank : new StaffRank[] {
+                StaffRank.DEVELOPER, StaffRank.ADMIN, StaffRank.FOUNDER}) {
+            assertTrue(StaffModeAccessPolicy.allowsSelfDropPickup(rank),
+                    "expected self-drop pickup allowed for " + rank);
+        }
+        for (StaffRank rank : new StaffRank[] {
+                StaffRank.HELPER, StaffRank.MOD, StaffRank.SYSTEM}) {
+            assertFalse(StaffModeAccessPolicy.allowsSelfDropPickup(rank),
+                    "expected self-drop pickup gate closed for " + rank);
+        }
+        assertFalse(StaffModeAccessPolicy.allowsSelfDropPickup(null));
+    }
+
+    @Test
+    void staffCreativeContainerDepositClassification() {
+        // Placing or swapping a staff-creative stack into a container slot is a deposit.
+        assertTrue(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.PLACE_ALL, true, true, false));
+        assertTrue(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.PLACE_ONE, true, true, false));
+        assertTrue(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.SWAP_WITH_CURSOR, true, true, false));
+        assertTrue(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.HOTBAR_SWAP, true, true, false));
+        // Shift-clicking a staff-creative stack out of the player inventory moves
+        // it into the open container: also a deposit.
+        assertTrue(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.MOVE_TO_OTHER_INVENTORY, false, false, true));
+        // Untagged stacks are never deposits under this rule.
+        assertFalse(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.PLACE_ALL, true, false, false));
+        assertFalse(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.MOVE_TO_OTHER_INVENTORY, false, false, false));
+        // Taking a stack out of a container, or moving one within the player
+        // inventory, is not a deposit.
+        assertFalse(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.MOVE_TO_OTHER_INVENTORY, true, false, true));
+        assertFalse(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.PICKUP_ALL, true, true, false));
+        assertFalse(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                InventoryAction.PLACE_ALL, false, true, false));
+        assertFalse(StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                null, true, true, true));
     }
 
     @Test

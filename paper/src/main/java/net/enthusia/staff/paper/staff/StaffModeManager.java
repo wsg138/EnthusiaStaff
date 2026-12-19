@@ -27,9 +27,12 @@ import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.event.ClickEvent;
 import net.kyori.adventure.text.event.HoverEvent;
 import net.kyori.adventure.text.format.NamedTextColor;
+import io.papermc.paper.event.player.PlayerItemFrameChangeEvent;
 import org.bukkit.GameMode;
 import org.bukkit.NamespacedKey;
+import org.bukkit.World;
 import org.bukkit.attribute.Attribute;
+import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
 import org.bukkit.entity.Projectile;
 import org.bukkit.event.EventHandler;
@@ -38,12 +41,16 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
 import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.inventory.ClickType;
 import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
 import org.bukkit.event.inventory.InventoryCreativeEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
+import org.bukkit.event.inventory.InventoryPickupItemEvent;
 import org.bukkit.event.inventory.InventoryType;
+import org.bukkit.event.player.PlayerArmorStandManipulateEvent;
 import org.bukkit.event.player.PlayerDropItemEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
@@ -76,6 +83,9 @@ public final class StaffModeManager implements Listener {
     private final NamespacedKey staffToolKey;
     private final NamespacedKey staffToolOwnerKey;
     private final NamespacedKey staffToolSessionKey;
+    private final NamespacedKey staffCreativeOwnerKey;
+    private final NamespacedKey itemDropperKey;
+    private final Map<String, Long> pickupDenialAudits = new ConcurrentHashMap<>();
     private final Map<UUID, StaffSessionSnapshot> active = new ConcurrentHashMap<>();
     private final Map<UUID, StaffSessionSnapshot> pendingLocalSessions = new ConcurrentHashMap<>();
     private final Map<UUID, StaffRank> ranks = new ConcurrentHashMap<>();
@@ -143,6 +153,8 @@ public final class StaffModeManager implements Listener {
         this.staffToolKey = new NamespacedKey(plugin, "staff_tool");
         this.staffToolOwnerKey = new NamespacedKey(plugin, "staff_tool_owner");
         this.staffToolSessionKey = new NamespacedKey(plugin, "staff_tool_session");
+        this.staffCreativeOwnerKey = new NamespacedKey(plugin, "staff_creative_owner");
+        this.itemDropperKey = new NamespacedKey(plugin, "item_dropper");
         this.activation = new StaffModeActivationCoordinator(
                 clock,
                 workers,
@@ -1435,17 +1447,72 @@ public final class StaffModeManager implements Listener {
         }
         StaffRank rank = rankForAction(player);
         if (permitsInventoryMove(isUnrestricted(player), rank)) {
-            audit(player, rank, "item-drop", describe(event.getItemDrop().getItemStack()));
+            if (isStaffCreativeItem(event.getItemDrop().getItemStack())) {
+                audit(player, rank, "staff-creative-item-drop",
+                        describe(event.getItemDrop().getItemStack()));
+            } else {
+                audit(player, rank, "item-drop", describe(event.getItemDrop().getItemStack()));
+            }
         }
+    }
+
+    // Every drop is stamped with its dropper so the staff-mode pickup rules can tell
+    // a player's own drops from other players' drops and from natural drops. This runs
+    // for all players, not only staff: the stamp has to exist before any staff member
+    // walks over the item.
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onDropStampDropper(PlayerDropItemEvent event) {
+        event.getItemDrop().getPersistentDataContainer().set(
+                itemDropperKey, PersistentDataType.STRING,
+                event.getPlayer().getUniqueId().toString());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPickup(EntityPickupItemEvent event) {
-        if (!(event.getEntity() instanceof Player player) || !protectedMode(player.getUniqueId())) {
-            return;
-        }
-        if (!permitsInventoryMove(isUnrestricted(player), rankForAction(player))) {
-            // Passive denied pickups intentionally have no noisy audit record.
+        ItemStack stack = event.getItem().getItemStack();
+        UUID creativeOwner = staffCreativeOwner(stack);
+        if (event.getEntity() instanceof Player player) {
+            boolean onDuty = protectedMode(player.getUniqueId());
+            if (creativeOwner != null) {
+                // A staff-creative item may only be recovered by the staff member who
+                // gained it, and only while they are on duty. Everyone else — players
+                // on or off duty — is refused, so the item can never become a normal
+                // item in someone else's hands.
+                if (onDuty && player.getUniqueId().equals(creativeOwner)) {
+                    return;
+                }
+                event.setCancelled(true);
+                if (onDuty) {
+                    auditPickupDenial(player, rankForAction(player), event.getItem(),
+                            "staff-creative-item", stack);
+                }
+                return;
+            }
+            if (!onDuty) {
+                return;
+            }
+            StaffRank rank = rankForAction(player);
+            if (isUnrestricted(player)) {
+                return;
+            }
+            if (StaffModeAccessPolicy.allowsSelfDropPickup(rank)) {
+                // Lincoln's policy: Admin and above may pick up only their own drops
+                // while on duty. Other players' drops and natural drops are refused.
+                if (player.getUniqueId().equals(dropperOf(event.getItem()))) {
+                    return;
+                }
+                event.setCancelled(true);
+                auditPickupDenial(player, rank, event.getItem(),
+                        dropperOf(event.getItem()) == null ? "natural-drop" : "other-player-drop",
+                        stack);
+                return;
+            }
+            if (!permitsInventoryMove(false, rank)) {
+                // Passive denied pickups intentionally have no noisy audit record.
+                event.setCancelled(true);
+            }
+        } else if (creativeOwner != null) {
+            // Mobs and other non-player entities never collect a staff-creative item.
             event.setCancelled(true);
         }
     }
@@ -1456,8 +1523,82 @@ public final class StaffModeManager implements Listener {
             return;
         }
         StaffRank rank = rankForAction(player);
+        ItemStack stack = event.getItem().getItemStack();
+        if (isStaffCreativeItem(stack)) {
+            audit(player, rank, "staff-creative-item-pickup", describe(stack));
+            return;
+        }
+        if (!isUnrestricted(player)
+                && StaffModeAccessPolicy.allowsSelfDropPickup(rank)
+                && player.getUniqueId().equals(dropperOf(event.getItem()))) {
+            audit(player, rank, "item-pickup-self", describe(stack));
+            return;
+        }
         if (permitsInventoryMove(isUnrestricted(player), rank)) {
-            audit(player, rank, "item-pickup", describe(event.getItem().getItemStack()));
+            audit(player, rank, "item-pickup", describe(stack));
+        }
+    }
+
+    // Refused pickups are audited (Lincoln asked for the record), but a player standing
+    // on a refused item retries constantly, so the same player/item/reason refusal is
+    // recorded at most once per ten seconds.
+    private void auditPickupDenial(Player player, StaffRank rank, Item item,
+                                   String reason, ItemStack stack) {
+        long now = System.currentTimeMillis();
+        String key = player.getUniqueId() + ":" + item.getUniqueId() + ":" + reason;
+        Long previous = pickupDenialAudits.get(key);
+        if (previous != null && now - previous < 10_000L) {
+            return;
+        }
+        if (pickupDenialAudits.size() > 512) {
+            pickupDenialAudits.clear();
+        }
+        pickupDenialAudits.put(key, now);
+        audit(player, rank, "item-pickup-denied", "reason=" + reason + " item=" + describe(stack));
+    }
+
+    // A dropped staff-creative item must not be vacuumed into a container by a hopper,
+    // and must never move through container automation if one somehow reaches an inventory.
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onHopperPickupItem(InventoryPickupItemEvent event) {
+        if (isStaffCreativeItem(event.getItem().getItemStack())) {
+            event.setCancelled(true);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onInventoryMoveItem(InventoryMoveItemEvent event) {
+        if (isStaffCreativeItem(event.getItem())) {
+            event.setCancelled(true);
+        }
+    }
+
+    // Equipping a staff-creative item onto an armor stand or into an item frame hands
+    // it to the world, where anyone could take it: both are container-style deposits.
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onArmorStandManipulate(PlayerArmorStandManipulateEvent event) {
+        Player player = event.getPlayer();
+        if (!protectedMode(player.getUniqueId())) {
+            return;
+        }
+        if (isStaffCreativeItem(event.getPlayerItem()) || isStaffCreativeItem(event.getArmorStandItem())) {
+            event.setCancelled(true);
+            audit(player, rankForAction(player), "staff-creative-containment-denied",
+                    "armor-stand item=" + describe(event.getPlayerItem()));
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onItemFrameChange(PlayerItemFrameChangeEvent event) {
+        Player player = event.getPlayer();
+        if (!protectedMode(player.getUniqueId())) {
+            return;
+        }
+        if (event.getAction() == PlayerItemFrameChangeEvent.ItemFrameChangeAction.PLACE
+                && isStaffCreativeItem(event.getItemStack())) {
+            event.setCancelled(true);
+            audit(player, rankForAction(player), "staff-creative-containment-denied",
+                    "item-frame item=" + describe(event.getItemStack()));
         }
     }
 
@@ -1564,20 +1705,44 @@ public final class StaffModeManager implements Listener {
             return;
         }
         StaffRank rank = rankForAction(player);
-        if (event instanceof InventoryCreativeEvent
-                && StaffModeAccessPolicy.blocksCreativeItemGain(rank, isUnrestricted(player))) {
+        if (event instanceof InventoryCreativeEvent) {
             // The creative set-slot path (creative menu, including a direct set into
             // the offhand slot) reaches this handler as an InventoryCreativeEvent.
-            // It must be denied here, before the early return below, because that
-            // return only audits permitted edits and never cancels anything:
-            // creative gains are not an inventory edit a staff session may perform,
-            // and a created item can be dropped into the world mid-session even
-            // though the exit restore wipes the on-duty inventory.
-            event.setCancelled(true);
-            audit(player, rank, "creative-item-gain-denied",
-                    "click=" + event.getClick() + " raw-slot=" + event.getRawSlot()
-                            + " item=" + describe(event.getCursor()));
-            return;
+            // Lincoln's policy: Admin and above keep creative gains on duty, so only
+            // lower ranks are denied here, before the early return below (that return
+            // only audits permitted edits and never cancels anything). Allowed gains
+            // are tagged as staff-creative items at MONITOR in onCompletedInventoryClick.
+            if (StaffModeAccessPolicy.blocksCreativeItemGain(rank, isUnrestricted(player))) {
+                event.setCancelled(true);
+                audit(player, rank, "creative-item-gain-denied",
+                        "click=" + event.getClick() + " raw-slot=" + event.getRawSlot()
+                                + " item=" + describe(event.getCursor()));
+                return;
+            }
+            if (creativeTargetsContainer(event)) {
+                // Even an allowed rank may not create an item straight into a
+                // container: that is a container deposit of a session item.
+                event.setCancelled(true);
+                audit(player, rank, "creative-item-gain-denied",
+                        "container-target click=" + event.getClick()
+                                + " raw-slot=" + event.getRawSlot()
+                                + " item=" + describe(event.getCursor()));
+                return;
+            }
+        }
+        // A staff-creative item must never be deposited into a container inventory,
+        // whatever the click path. This runs before the unrestricted early return
+        // below: containment binds the item, not the rank.
+        Inventory containmentTop = event.getView().getTopInventory();
+        if (isContainerTopInventory(containmentTop)) {
+            ItemStack deposit = staffCreativeDepositStack(event, player);
+            if (deposit != null) {
+                event.setCancelled(true);
+                audit(player, rank, "staff-creative-containment-denied",
+                        "container=" + containmentTop.getType() + " click=" + event.getClick()
+                                + " action=" + event.getAction() + " item=" + describe(deposit));
+                return;
+            }
         }
         int hotbarButton = event.getHotbarButton();
         boolean hotbarStaffTool = hotbarButton >= 0 && hotbarButton < 9
@@ -1631,6 +1796,17 @@ public final class StaffModeManager implements Listener {
             return;
         }
         StaffRank rank = rankForAction(player);
+        // Dragging a staff-creative stack across a container's slots deposits it there.
+        Inventory dragTop = event.getView().getTopInventory();
+        if (isContainerTopInventory(dragTop)
+                && isStaffCreativeItem(event.getOldCursor())
+                && StaffModeWorldInteractionListener.touchesProtectedContainerSlot(
+                        event.getRawSlots(), dragTop.getSize())) {
+            event.setCancelled(true);
+            audit(player, rank, "staff-creative-containment-denied",
+                    "container=" + dragTop.getType() + " drag item=" + describe(event.getOldCursor()));
+            return;
+        }
         if (isStaffTool(event.getOldCursor()) && !permitsToolDrag(player, event)) {
             event.setCancelled(true);
             return;
@@ -1691,6 +1867,17 @@ public final class StaffModeManager implements Listener {
         }
         StaffRank rank = rankForAction(player);
         boolean unrestricted = isUnrestricted(player);
+        if (event instanceof InventoryCreativeEvent
+                && !StaffModeAccessPolicy.blocksCreativeItemGain(rank, unrestricted)) {
+            // An allowed creative gain becomes a staff-creative item the moment it
+            // lands: tag it so the containment, drop and pickup rules can follow it.
+            // Unrestricted identities are the operator escape hatch and stay untagged.
+            ItemStack gained = unrestricted ? event.getCursor() : tagCreativeGain(event, player);
+            audit(player, rank, "creative-item-gain",
+                    "click=" + event.getClick() + " raw-slot=" + event.getRawSlot()
+                            + " item=" + describe(gained));
+            return;
+        }
         boolean ender = event.getView().getTopInventory().getType() == InventoryType.ENDER_CHEST;
         if (shouldAuditCompletedGenericInventoryEdit(unrestricted, rank, ender)
                 && shouldAuditGenericInventoryClick(event.getAction(),
@@ -1699,6 +1886,42 @@ public final class StaffModeManager implements Listener {
                     event.getClick() + " container=" + event.getView().getTopInventory().getType()
                             + " item=" + describe(event.getCurrentItem()));
         }
+    }
+
+    // Tags the item a creative event just produced, wherever it landed: the cursor
+    // (menu pick-up) or the clicked player-inventory slot (direct set, offhand
+    // included). Tagging mutates the live stacks in place, so split stacks and
+    // later inventory moves keep the mark. Returns the gained stack for the audit.
+    private ItemStack tagCreativeGain(InventoryClickEvent event, Player player) {
+        UUID owner = player.getUniqueId();
+        ItemStack gained = null;
+        ItemStack cursor = event.getCursor();
+        if (cursor != null && !cursor.getType().isAir()) {
+            event.setCursor(tagStaffCreativeItem(cursor, owner));
+            gained = cursor;
+        }
+        Inventory clicked = event.getClickedInventory();
+        if (clicked != null && clicked.getType() == InventoryType.PLAYER && event.getSlot() >= 0) {
+            ItemStack placed = clicked.getItem(event.getSlot());
+            if (placed != null && !placed.getType().isAir()) {
+                tagStaffCreativeItem(placed, owner);
+                if (gained == null) {
+                    gained = placed;
+                }
+            }
+        }
+        if (event.getRawSlot() == 45) {
+            // Direct set into the offhand (window raw slot 45): tag it explicitly as
+            // well, so the mark does not depend on slot-number conversion.
+            ItemStack offhand = player.getInventory().getItemInOffHand();
+            if (offhand != null && !offhand.getType().isAir()) {
+                tagStaffCreativeItem(offhand, owner);
+                if (gained == null) {
+                    gained = offhand;
+                }
+            }
+        }
+        return gained;
     }
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
@@ -1969,6 +2192,14 @@ public final class StaffModeManager implements Listener {
         profileApplications.add(playerId);
         snapshotRestorations.add(playerId);
         try {
+            // Staff-creative items end with the session: one on the cursor is cleared
+            // here (the snapshot restore below overwrites the inventory itself), and
+            // any the player dropped into the world are removed, never left behind
+            // as items other players could pick up.
+            if (isStaffCreativeItem(player.getItemOnCursor())) {
+                player.setItemOnCursor(null);
+            }
+            removeDroppedStaffCreativeItems(player);
             removeStaffTools(player);
             if (player.getGameMode() == GameMode.SPECTATOR) {
                 player.setSpectatorTarget(null);
@@ -2467,6 +2698,120 @@ public final class StaffModeManager implements Listener {
     private boolean isStaffTool(ItemStack item) {
         return item != null && item.hasItemMeta()
                 && item.getItemMeta().getPersistentDataContainer().has(staffToolKey, PersistentDataType.STRING);
+    }
+
+    // Staff-creative items (Lincoln's policy, Dec 18, 2026): items an Admin-or-above
+    // staff member gained from the creative menu while on duty. The stack carries its
+    // owner's UUID in its persistent data, so the mark survives inventory moves,
+    // splits and drops inside the session; it is what the containment, drop and
+    // pickup rules key on.
+    private boolean isStaffCreativeItem(ItemStack item) {
+        return staffCreativeOwner(item) != null;
+    }
+
+    private UUID staffCreativeOwner(ItemStack item) {
+        if (item == null || item.getType().isAir() || !item.hasItemMeta()) {
+            return null;
+        }
+        String raw = item.getItemMeta().getPersistentDataContainer()
+                .get(staffCreativeOwnerKey, PersistentDataType.STRING);
+        if (raw == null) {
+            return null;
+        }
+        try {
+            return UUID.fromString(raw);
+        } catch (IllegalArgumentException exception) {
+            return null;
+        }
+    }
+
+    private ItemStack tagStaffCreativeItem(ItemStack item, UUID owner) {
+        ItemMeta meta = item.getItemMeta();
+        if (meta == null) {
+            return item;
+        }
+        meta.getPersistentDataContainer().set(
+                staffCreativeOwnerKey, PersistentDataType.STRING, owner.toString());
+        item.setItemMeta(meta);
+        return item;
+    }
+
+    private UUID dropperOf(Item item) {
+        String raw = item.getPersistentDataContainer().get(itemDropperKey, PersistentDataType.STRING);
+        if (raw == null) {
+            return null;
+        }
+        try {
+            return UUID.fromString(raw);
+        } catch (IllegalArgumentException exception) {
+            return null;
+        }
+    }
+
+    // The open top inventory counts as a container when it is any inventory other
+    // than the player's own: their inventory screen (PLAYER/CRAFTING tops) and the
+    // creative menu itself are the only non-container views.
+    static boolean isContainerTopInventory(Inventory top) {
+        return top != null
+                && top.getType() != InventoryType.PLAYER
+                && top.getType() != InventoryType.CRAFTING
+                && top.getType() != InventoryType.CREATIVE;
+    }
+
+    private boolean creativeTargetsContainer(InventoryClickEvent event) {
+        Inventory clicked = event.getClickedInventory();
+        return clicked != null
+                && clicked.getType() != InventoryType.PLAYER
+                && isContainerTopInventory(event.getView().getTopInventory())
+                && clicked.equals(event.getView().getTopInventory());
+    }
+
+    // Returns the staff-creative stack a click would deposit into the open container,
+    // or null when the click deposits nothing staff-creative. The incoming stack is
+    // the cursor for ordinary placements, the referenced hotbar stack for number-key
+    // clicks, and the offhand stack for swap-offhand clicks.
+    private ItemStack staffCreativeDepositStack(InventoryClickEvent event, Player player) {
+        Inventory clicked = event.getClickedInventory();
+        if (clicked == null) {
+            return null;
+        }
+        boolean clickedTop = clicked.equals(event.getView().getTopInventory());
+        ItemStack incoming;
+        if (event.getClick() == ClickType.SWAP_OFFHAND) {
+            incoming = player.getInventory().getItemInOffHand();
+        } else if (event.getHotbarButton() >= 0) {
+            incoming = player.getInventory().getItem(event.getHotbarButton());
+        } else {
+            incoming = event.getCursor();
+        }
+        boolean incomingTagged = isStaffCreativeItem(incoming);
+        boolean currentTagged = isStaffCreativeItem(event.getCurrentItem());
+        if (!StaffModeAccessPolicy.blocksStaffCreativeContainerDeposit(
+                event.getAction(), clickedTop, incomingTagged, currentTagged)) {
+            return null;
+        }
+        return clickedTop ? incoming : event.getCurrentItem();
+    }
+
+    // Session restore is the point of no return for a staff session on this backend
+    // (exit, disconnect and recovery all pass through it): any staff-creative items
+    // the player dropped and never recovered are removed from the world here, so
+    // they can never outlive the session as items for other players.
+    private void removeDroppedStaffCreativeItems(Player player) {
+        UUID owner = player.getUniqueId();
+        int removed = 0;
+        for (World world : plugin.getServer().getWorlds()) {
+            for (Item dropped : world.getEntitiesByClass(Item.class)) {
+                if (owner.equals(staffCreativeOwner(dropped.getItemStack()))) {
+                    dropped.remove();
+                    removed++;
+                }
+            }
+        }
+        if (removed > 0) {
+            audit(player, rankForAction(player), "staff-creative-item-cleanup",
+                    "removed=" + removed + " dropped staff-creative items at session restore");
+        }
     }
 
     private void clearStaffToolCursor(Player player) {
