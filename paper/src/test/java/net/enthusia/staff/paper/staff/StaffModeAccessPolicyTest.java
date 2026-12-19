@@ -27,6 +27,22 @@ class StaffModeAccessPolicyTest {
     }
 
     @Test
+    void creativeItemGainBlockedForEveryRankWhileOnDuty() {
+        // Regression: a staff-mode player in creative could create an item straight
+        // into the offhand slot from the creative menu and drop it into the world,
+        // even though the exit restore wipes the on-duty inventory. Creative gains
+        // are denied at every rank; only unrestricted identities keep them.
+        for (StaffRank rank : StaffRank.values()) {
+            assertTrue(StaffModeAccessPolicy.blocksCreativeItemGain(rank, false),
+                    "expected creative gain blocked for " + rank);
+            assertFalse(StaffModeAccessPolicy.blocksCreativeItemGain(rank, true),
+                    "expected creative gain allowed for unrestricted " + rank);
+        }
+        assertTrue(StaffModeAccessPolicy.blocksCreativeItemGain(null, false));
+        assertFalse(StaffModeAccessPolicy.blocksCreativeItemGain(null, true));
+    }
+
+    @Test
     void deniedGameModeAuditRecordsOnlyRequestedMode() {
         assertEquals("requested=CREATIVE",
                 StaffModeManager.deniedGameModeAuditDetail(GameMode.CREATIVE));

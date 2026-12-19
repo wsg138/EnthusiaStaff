@@ -26,6 +26,17 @@ public final class StaffModeAccessPolicy {
                 || (enderChestView && blocksEnderChestMutation(rank));
     }
 
+    /**
+     * Creative-menu item gains are never part of a staff session, at any rank: the
+     * on-duty inventory is issued by the staff tool system and the pre-staff inventory
+     * is restored verbatim on exit, so an item created from the creative menu (into a
+     * normal slot or the offhand) can only leave the session by being dropped into the
+     * world. Only explicitly unrestricted identities keep creative gains on duty.
+     */
+    static boolean blocksCreativeItemGain(StaffRank rank, boolean unrestricted) {
+        return !unrestricted;
+    }
+
     static boolean blocksStaffToolTransfer(
             ClickType click,
             boolean currentItemIsStaffTool,

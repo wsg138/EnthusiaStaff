@@ -40,6 +40,7 @@ import org.bukkit.event.entity.EntityDamageEvent;
 import org.bukkit.event.entity.EntityPickupItemEvent;
 import org.bukkit.event.inventory.InventoryAction;
 import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryCreativeEvent;
 import org.bukkit.event.inventory.InventoryDragEvent;
 import org.bukkit.event.inventory.InventoryOpenEvent;
 import org.bukkit.event.inventory.InventoryType;
@@ -1563,6 +1564,21 @@ public final class StaffModeManager implements Listener {
             return;
         }
         StaffRank rank = rankForAction(player);
+        if (event instanceof InventoryCreativeEvent
+                && StaffModeAccessPolicy.blocksCreativeItemGain(rank, isUnrestricted(player))) {
+            // The creative set-slot path (creative menu, including a direct set into
+            // the offhand slot) reaches this handler as an InventoryCreativeEvent.
+            // It must be denied here, before the early return below, because that
+            // return only audits permitted edits and never cancels anything:
+            // creative gains are not an inventory edit a staff session may perform,
+            // and a created item can be dropped into the world mid-session even
+            // though the exit restore wipes the on-duty inventory.
+            event.setCancelled(true);
+            audit(player, rank, "creative-item-gain-denied",
+                    "click=" + event.getClick() + " raw-slot=" + event.getRawSlot()
+                            + " item=" + describe(event.getCursor()));
+            return;
+        }
         int hotbarButton = event.getHotbarButton();
         boolean hotbarStaffTool = hotbarButton >= 0 && hotbarButton < 9
                 && isStaffTool(player.getInventory().getItem(hotbarButton));
