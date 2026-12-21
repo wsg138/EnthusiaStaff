@@ -31,6 +31,9 @@ import net.enthusia.staff.domain.sanction.SanctionSpec;
 import net.enthusia.staff.domain.sanction.SanctionType;
 
 public final class ReasonPolicyConfigurationLoader {
+    private static final java.util.Set<String> EVASION_REASONS =
+            java.util.Set.of("evasion.ban", "evasion.network-identity-ban");
+
     private static final Pattern STABLE_ID = Pattern.compile("[a-z0-9]+(?:[.-][a-z0-9]+)*");
     private static final String ROOT_PATH = "root";
     private static final String FAMILY_FIELD = "family";
@@ -270,6 +273,14 @@ public final class ReasonPolicyConfigurationLoader {
         List<PunishmentStep> steps = new ArrayList<>();
         for (int index = 0; index < ladder.size(); index++) {
             steps.add(parseStep(ladder.get(index), index, path + ".ladder[" + index + "]"));
+        }
+        // Existing installations retain the progressive YAML across upgrades.
+        if (EVASION_REASONS.contains(id)) {
+            var permanent = steps.stream().filter(step -> step.sanctions().size() == 1
+                    && step.sanctions().getFirst().type().isBan()
+                    && step.sanctions().getFirst().length().isPermanent()).findFirst()
+                    .orElseThrow(() -> invalid(path + " requires a permanent ban step"));
+            steps = List.of(new PunishmentStep(0, permanent.label(), permanent.sanctions()));
         }
         boolean publicByDefault = bool(node, PUBLIC_DEFAULT_FIELD, defaults.publicByDefault(), path);
         requirePublicDefault(publicByDefault, path + ".public-default");
